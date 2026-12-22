@@ -1,0 +1,21 @@
+name: luna
+
+on:
+  push:
+    paths: ["supabase/**", ".github/workflows/luna.yml"]
+  pull_request:
+    paths: ["supabase/**", ".github/workflows/luna.yml"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: supabase/functions/luna
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: deno check index.ts luna_test.ts
+      - run: deno test --frozen --allow-env --allow-read --allow-sys

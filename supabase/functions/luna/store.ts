@@ -1,0 +1,84 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { GroupStore, OpenStore, Platform } from "./types.ts";
+
+const RETENTION_DAYS = 30;
+const TASK_COLUMNS = "id, title, assignee, due_date, status";
+
+function check<T>(result: { data: T; error: { message: string } | null }): T {
+  if (result.error) throw new Error(`Supabase: ${result.error.message}`);
+  return result.data;
+}
+
+export function supabaseStore(sb: SupabaseClient): OpenStore {
+  return (platform: Platform, groupId: string): GroupStore => {
+    const group = { platform, group_id: groupId };
+    return {
+      async isApproved() {
+        check(await sb.from("luna_groups").upsert(group, {
+          onConflict: "platform,group_id",
+          ignoreDuplicates: true,
+        }));
+        const row = check(await sb.from("luna_groups").select("approved").match(group).single());
+        return row?.approved === true;
+      },
+      async saveMessage(messageId, sender, content, isLuna) {
+        const rows = check(
+          await sb.from("luna_messages").upsert(
+            { ...group, message_id: messageId, sender, content, is_luna: isLuna },
+            { onConflict: "platform,message_id", ignoreDuplicates: true },
+          ).select("id"),
+        );
+        return (rows?.length ?? 0) > 0;
+      },
+      async deleteMessage(messageId) {
+        check(await sb.from("luna_messages").delete().match({ ...group, message_id: messageId }));
+      },
+      async history(limit) {
+        const rows = check(
+          await sb.from("luna_messages").select("sender, is_luna, content, created_at")
+            .match(group).order("id", { ascending: false }).limit(limit),
+        );
+        return (rows ?? []).reverse().map((r) => ({
+          sender: r.sender,
+          isLuna: r.is_luna,
+          content: r.content,
+          createdAt: r.created_at,
+        }));
+      },
+      async repliesInLastHour() {
+        const since = new Date(Date.now() - 3_600_000).toISOString();
+        const { count, error } = await sb.from("luna_messages")
+          .select("id", { count: "exact", head: true })
+          .match({ ...group, is_luna: true }).gte("created_at", since);
+        if (error) throw new Error(`Supabase: ${error.message}`);
+        return count ?? 0;
+      },
+      async createTask(task, createdBy) {
+        return check(
+          await sb.from("luna_tasks").insert({ ...group, ...task, created_by: createdBy })
+            .select(TASK_COLUMNS).single(),
+        )!;
+      },
+      async listTasks(includeClosed) {
+        let query = sb.from("luna_tasks").select(TASK_COLUMNS).match(group);
+        if (!includeClosed) query = query.in("status", ["todo", "doing"]);
+        return check(
+          await query.order("due_date", { ascending: true, nullsFirst: false }).limit(100),
+        ) ?? [];
+      },
+      async updateTask(id, patch) {
+        return check(
+          await sb.from("luna_tasks").update({ ...patch, updated_at: new Date().toISOString() })
+            .match({ ...group, id }).select(TASK_COLUMNS).maybeSingle(),
+        );
+      },
+      async knowledge() {
+        return check(await sb.from("luna_knowledge").select("topic, content").order("topic")) ?? [];
+      },
+      async purgeOldMessages() {
+        const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString();
+        check(await sb.from("luna_messages").delete().lt("created_at", cutoff));
+      },
+    };
+  };
+}

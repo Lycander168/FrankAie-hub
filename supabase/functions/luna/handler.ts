@@ -1,0 +1,130 @@
+import { type LineEvent, parseLine, verifyLine } from "./line.ts";
+import { decryptWecom, parseWecom, verifyWecom } from "./wecom.ts";
+import type { ChatLine, GroupStore, Inbound, OpenStore } from "./types.ts";
+
+const HISTORY_LIMIT = 60;
+const MAX_REPLIES_PER_HOUR = 60;
+const MAX_STORED_CHARS = 4000;
+
+export type Think = (ctx: {
+  store: GroupStore;
+  inbound: Inbound;
+  sender: string;
+  history: ChatLine[];
+  knowledge: { topic: string; content: string }[];
+}) => Promise<string>;
+
+export interface Deps {
+  openStore: OpenStore;
+  think: Think;
+  /** 讓平台先收到 200，AI 在背景處理 */
+  background: (work: Promise<void>) => void;
+  line?: { secret: string; token: string };
+  wecom?: { token: string; aesKey: string };
+}
+
+export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
+  const store = deps.openStore(inbound.platform, inbound.groupId);
+  if (!(await store.isApproved())) {
+    if (inbound.addressed) await inbound.reply("這個群組還沒啟用 LUNA，請管理員先核准。");
+    return;
+  }
+
+  const name = await inbound.senderName().catch((err) => {
+    console.warn("sender name lookup failed:", String(err));
+    return undefined;
+  });
+  const sender = name ?? "未知成員";
+
+  // 先讀歷史再存，歷史就不會包含這一則
+  const history = inbound.addressed ? await store.history(HISTORY_LIMIT) : [];
+  const isNew = await store.saveMessage(
+    inbound.messageId,
+    sender,
+    inbound.text.slice(0, MAX_STORED_CHARS),
+    false,
+  );
+  if (!isNew || !inbound.addressed) return;
+
+  if (await store.repliesInLastHour() >= MAX_REPLIES_PER_HOUR) {
+    await inbound.reply("我這小時的回覆次數到上限了，請稍後再找我。");
+    return;
+  }
+
+  let reply: string;
+  try {
+    reply = await deps.think({ store, inbound, sender, history, knowledge: await store.knowledge() });
+  } catch (err) {
+    console.error("LUNA failed:", err);
+    await inbound.reply("我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。");
+    return;
+  }
+  await inbound.reply(reply);
+  await store.saveMessage(`luna:${inbound.messageId}`, "LUNA", reply.slice(0, MAX_STORED_CHARS), true);
+  await store.purgeOldMessages();
+}
+
+function run(deps: Deps, work: () => Promise<void>) {
+  deps.background(work().catch((err) => console.error("background work failed:", err)));
+}
+
+async function handleLine(req: Request, deps: Deps, config: NonNullable<Deps["line"]>) {
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  const body = await req.text();
+  if (!verifyLine(body, req.headers.get("x-line-signature"), config.secret)) {
+    return new Response("Bad signature", { status: 401 });
+  }
+  const events: LineEvent[] = JSON.parse(body).events ?? [];
+  run(deps, async () => {
+    // 依序處理，確保同一批訊息的順序；單則失敗不影響其他則
+    for (const event of events) {
+      try {
+        const groupId = event.source?.groupId;
+        if (event.type === "unsend" && event.unsend && groupId) {
+          await deps.openStore("line", groupId).deleteMessage(event.unsend.messageId);
+          continue;
+        }
+        const inbound = parseLine(event, config.token);
+        if (inbound) await processMessage(inbound, deps);
+      } catch (err) {
+        console.error("LINE event failed:", err);
+      }
+    }
+  });
+  return new Response("OK");
+}
+
+async function handleWecom(req: Request, url: URL, deps: Deps, config: NonNullable<Deps["wecom"]>) {
+  const query = url.searchParams;
+  if (req.method === "GET") {
+    // 後台儲存網址時的驗證；未編碼的 + 會被解析成空白，要還原
+    const echo = (query.get("echostr") ?? "").replaceAll(" ", "+");
+    if (!echo || !verifyWecom(config.token, query, echo)) {
+      return new Response("Bad signature", { status: 401 });
+    }
+    return new Response(decryptWecom(config.aesKey, echo));
+  }
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  const encrypted = await req.json().then((b) => b?.encrypt, () => undefined);
+  if (typeof encrypted !== "string" || !verifyWecom(config.token, query, encrypted)) {
+    return new Response("Bad signature", { status: 401 });
+  }
+  const inbound = parseWecom(JSON.parse(decryptWecom(config.aesKey, encrypted)));
+  if (inbound) run(deps, () => processMessage(inbound, deps));
+  return new Response(null, { status: 200 });
+}
+
+export async function handle(req: Request, deps: Deps): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.pathname.endsWith("/line")) {
+    return deps.line
+      ? await handleLine(req, deps, deps.line)
+      : new Response("LINE not configured", { status: 503 });
+  }
+  if (url.pathname.endsWith("/wecom")) {
+    return deps.wecom
+      ? await handleWecom(req, url, deps, deps.wecom)
+      : new Response("WeCom not configured", { status: 503 });
+  }
+  return new Response("Not found", { status: 404 });
+}

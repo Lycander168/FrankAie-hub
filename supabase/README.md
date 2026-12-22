@@ -1,0 +1,55 @@
+# LUNA 群組助理（LINE／企業微信）
+
+同事在工作群組 @LUNA，她會看近期對話、建立與更新任務、做摘要、寫草稿，並以 AI 助理的身分回覆。
+
+```
+LINE 群組 ──────┐
+                ├─→ Edge Function「luna」─→ Claude ─→ 回覆群組
+企業微信內部群 ─┘            └─→ luna_* 資料表（任務、對話、公司知識）
+```
+
+## 能力與限制
+
+| 項目 | LINE | 企業微信 |
+| --- | --- | --- |
+| 觸發方式 | @ 她，或訊息以「Luna」開頭 | @ 她 |
+| 看得到的訊息 | 啟用後的全部文字訊息，可做群組摘要 | 只有 @ 她的訊息，無法摘要全群 |
+| 群組限制 | 每個群組只能有一個官方帳號 | 僅限企業內部群，外部群不支援 |
+| 個人微信群 | 不適用 | 不支援，微信沒有提供官方機器人介面 |
+
+- 任務以群組為單位隔離，各群組互相看不到。
+- 目前不讀圖片、檔案、語音，也不會主動發提醒。
+- 對話保留 30 天，每次回覆後清除過期訊息。LINE 收回的訊息會同步刪除。
+- 每個群組每小時最多回覆 60 次，避免費用失控。
+
+## 上線步驟
+
+1. **套用資料表**：執行 `supabase db push`，或把 `migrations/` 內的 SQL 貼到 SQL Editor 執行。
+2. **設定 Secrets**（Supabase 後台 → Edge Functions → Secrets，勿寫進程式碼或聊天）：
+
+   | 名稱 | 來源 |
+   | --- | --- |
+   | `ANTHROPIC_API_KEY` | Claude Console |
+   | `LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN` | LINE Developers Console |
+   | `WECOM_BOT_TOKEN`、`WECOM_BOT_AES_KEY` | 企業微信智能機器人的 API 模式設定頁 |
+
+   只設定其中一個平台也能運作。
+3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna --use-api`。
+4. **接 LINE**：建議另開一個內部專用官方帳號，不要用對客戶的帳號。
+   - Webhook URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/line`，並開啟 Use webhook。
+   - 開啟 Allow bot to join group chats，關閉自動回應訊息。
+5. **接企業微信**：建立智能機器人，選 API 模式的「URL 回調」。
+   - URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/wecom`。
+   - 要先完成步驟 2、3，後台儲存時才會通過網址驗證。
+6. **核准群組**：把 LUNA 加入群組並 @ 她一次，再到 `luna_groups` 資料表把該群組的 `approved` 改成 `true`。核准前她不存對話，也不呼叫 AI。
+7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。所有已核准群組都能問到這些內容，不要放機密。
+
+啟用前請告知群組成員：對話會存入公司資料庫，並在有人 @LUNA 時送給 Claude 處理。
+
+## 開發
+
+```bash
+cd supabase/functions/luna
+deno check index.ts luna_test.ts
+deno test --allow-env --allow-read --allow-sys
+```

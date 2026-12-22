@@ -1,0 +1,54 @@
+export type Platform = "line" | "wecom";
+
+/** 兩個平台的訊息統一成這個格式後，後續流程完全共用。 */
+export interface Inbound {
+  platform: Platform;
+  groupId: string;
+  messageId: string;
+  senderId: string | undefined;
+  text: string;
+  /** 是否在叫 LUNA（@ 或以 Luna 開頭） */
+  addressed: boolean;
+  /** 只有 addressed 的訊息會呼叫 */
+  reply: (text: string) => Promise<void>;
+  /** 查顯示名稱；查不到時丟錯或回 undefined 皆可 */
+  senderName: () => Promise<string | undefined>;
+}
+
+export interface ChatLine {
+  sender: string;
+  isLuna: boolean;
+  content: string;
+  createdAt: string;
+}
+
+export const TASK_STATUSES = ["todo", "doing", "done", "cancelled"] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export interface Task {
+  id: number;
+  title: string;
+  assignee: string | null;
+  due_date: string | null;
+  status: TaskStatus;
+}
+
+export type TaskPatch = Partial<Omit<Task, "id">>;
+
+/** 所有方法都綁定單一群組，模型無法指定其他群組。 */
+export interface GroupStore {
+  /** 首次見到的群組會登記為未核准 */
+  isApproved(): Promise<boolean>;
+  /** 存入訊息；重複的 messageId 回傳 false */
+  saveMessage(messageId: string, sender: string, content: string, isLuna: boolean): Promise<boolean>;
+  deleteMessage(messageId: string): Promise<void>;
+  history(limit: number): Promise<ChatLine[]>;
+  repliesInLastHour(): Promise<number>;
+  createTask(task: Omit<Task, "id" | "status">, createdBy: string): Promise<Task>;
+  listTasks(includeClosed: boolean): Promise<Task[]>;
+  updateTask(id: number, patch: TaskPatch): Promise<Task | null>;
+  knowledge(): Promise<{ topic: string; content: string }[]>;
+  purgeOldMessages(): Promise<void>;
+}
+
+export type OpenStore = (platform: Platform, groupId: string) => GroupStore;

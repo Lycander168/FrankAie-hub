@@ -1,0 +1,4 @@
+# LINE / 企業微信不會帶 Supabase JWT；身分改由 luna 函式內的平台簽章驗證把關。
+[functions.luna]
+verify_jwt = false
+import_map = "./functions/luna/deno.json"
