@@ -1,5 +1,11 @@
 export type Platform = "line" | "wecom";
 
+export interface Reply {
+  text: string;
+  /** 公開圖片網址 */
+  images?: string[];
+}
+
 /** 兩個平台的訊息統一成這個格式後，後續流程完全共用。 */
 export interface Inbound {
   platform: Platform;
@@ -10,7 +16,7 @@ export interface Inbound {
   /** 是否在叫 LUNA（@ 或以 Luna 開頭） */
   addressed: boolean;
   /** 只有 addressed 的訊息會呼叫 */
-  reply: (text: string) => Promise<void>;
+  reply: (reply: Reply) => Promise<void>;
   /** 查顯示名稱；查不到時丟錯或回 undefined 皆可 */
   senderName: () => Promise<string | undefined>;
   /** 引用回覆的那則訊息 */

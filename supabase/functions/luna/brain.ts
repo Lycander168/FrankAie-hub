@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
+import type { Annotate } from "./annotate.ts";
 import { buildImageTools, buildTools } from "./tools.ts";
 import { buildPrompt, SYSTEM_PROMPT } from "./prompt.ts";
 import type { Think } from "./handler.ts";
@@ -8,7 +9,7 @@ import { IMAGE_MARK } from "./types.ts";
 const MODEL = "claude-opus-5-6";
 const DEADLINE_MS = 110_000; // Supabase 免費方案的函式上限是 150 秒
 
-export function claudeBrain(client: Anthropic): Think {
+export function claudeBrain(client: Anthropic, annotate?: Annotate): Think {
   return async ({ store, inbound, sender, history, knowledge }) => {
     const system = knowledge.length === 0
       ? SYSTEM_PROMPT
@@ -17,9 +18,13 @@ export function claudeBrain(client: Anthropic): Think {
 
     const imageIds = history.filter((m) => m.content === IMAGE_MARK && !m.isLuna).map((m) => m.id);
     const { fetchImage } = inbound;
+    const annotated = new Map<number, string>();
     const tools = [
       ...buildTools(store, sender),
-      ...buildImageTools(fetchImage && { ids: imageIds, fetch: fetchImage }),
+      ...buildImageTools(
+        fetchImage && { ids: imageIds, fetch: fetchImage },
+        annotate && { render: annotate, results: annotated },
+      ),
     ];
     // 聊天重視速度；可能要看圖校稿時多花一點時間，換取準確度
     const mayViewImages = imageIds.length > 0 ||
@@ -28,7 +33,7 @@ export function claudeBrain(client: Anthropic): Think {
     const message = await client.beta.messages.toolRunner({
       model: MODEL,
       max_tokens: 16000,
-      max_iterations: 6,
+      max_iterations: 8,
       output_config: { effort: mayViewImages ? "medium" : "low" },
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
@@ -42,8 +47,8 @@ export function claudeBrain(client: Anthropic): Think {
     if (message.stop_reason !== "end_turn") {
       throw new Error(`Claude stopped early: ${message.stop_reason}`);
     }
-    const reply = message.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("").trim();
-    if (!reply) throw new Error("Claude returned no text");
-    return reply;
+    const text = message.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("").trim();
+    if (!text) throw new Error("Claude returned no text");
+    return { text, images: [...annotated.values()] };
   };
 }

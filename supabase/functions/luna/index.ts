@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@supabase/supabase-js";
+import { remoteAnnotate } from "./annotate.ts";
 import { claudeBrain } from "./brain.ts";
 import { type Deps, handle } from "./handler.ts";
 import { supabaseStore } from "./store.ts";
@@ -22,13 +23,19 @@ function pair(a: string, b: string): [string, string] | undefined {
 const line = pair("LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN");
 const wecom = pair("WECOM_BOT_TOKEN", "WECOM_BOT_AES_KEY");
 
+const url = required("SUPABASE_URL");
+const serviceKey = required("SUPABASE_SERVICE_ROLE_KEY");
+
 const deps: Deps = {
   openStore: supabaseStore(
-    createClient(required("SUPABASE_URL"), required("SUPABASE_SERVICE_ROLE_KEY"), {
+    createClient(url, serviceKey, {
       auth: { persistSession: false },
     }),
   ),
-  think: claudeBrain(new Anthropic({ apiKey: required("ANTHROPIC_API_KEY"), maxRetries: 1 })),
+  think: claudeBrain(
+    new Anthropic({ apiKey: required("ANTHROPIC_API_KEY"), maxRetries: 1 }),
+    remoteAnnotate(url, serviceKey),
+  ),
   background: (work) => EdgeRuntime.waitUntil(work),
   line: line && { secret: line[0], token: line[1] },
   wecom: wecom && { token: wecom[0], aesKey: wecom[1] },

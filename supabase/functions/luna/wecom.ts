@@ -47,11 +47,12 @@ export function parseWecom(msg: WecomMessage): Inbound | null {
     text: msg.text.content,
     addressed: true, // 企業微信只在被 @ 時才會回呼
     senderName: () => Promise.resolve(userId),
-    reply: async (text) => {
+    reply: async ({ text, images = [] }) => {
+      const links = images.map((url, i) => `\n[標註圖 ${i + 1}](${url})`).join("");
       const res = await fetch(responseUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ msgtype: "markdown", markdown: { content: text.slice(0, MAX_TEXT) } }),
+        body: JSON.stringify({ msgtype: "markdown", markdown: { content: text.slice(0, MAX_TEXT - links.length) + links } }),
         signal: AbortSignal.timeout(10_000),
       });
       const body = await res.text();

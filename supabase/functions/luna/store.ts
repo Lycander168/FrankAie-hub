@@ -79,6 +79,14 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
       async purgeOldMessages() {
         const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString();
         check(await sb.from("luna_messages").delete().lt("created_at", cutoff));
+
+        // 標註圖依日期分資料夾，每次清掉最舊的一個過期資料夾
+        const bucket = sb.storage.from("luna-annotated");
+        const oldest = check(await bucket.list("", { limit: 1, sortBy: { column: "name", order: "asc" } }))?.[0]?.name;
+        if (oldest && oldest < cutoff.slice(0, 10)) {
+          const files = check(await bucket.list(oldest, { limit: 1000 })) ?? [];
+          check(await bucket.remove(files.map((f) => `${oldest}/${f.name}`)));
+        }
       },
     };
   };

@@ -1,5 +1,6 @@
+import type { Annotate, Mark } from "./annotate.ts";
 import { type DropboxListing, openDropbox } from "./dropbox.ts";
-import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES } from "./images.ts";
+import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
 import { TASK_STATUSES } from "./types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
 
@@ -55,8 +56,100 @@ export interface ImageSource {
   fetch: (messageId: string) => Promise<Uint8Array>;
 }
 
+export interface Annotations {
+  render: Annotate;
+  /** 圖片編號 → 標註圖網址，回覆時一併送出 */
+  results: Map<number, string>;
+}
+
+const MAX_MARKS = 20;
+const MAX_ANNOTATE_PIXELS = 12_000_000; // 繪圖函式的 CPU 與記憶體上限
+const PARALLEL_RENDERS = 3;
+
+function parseMark(value: unknown): Mark {
+  const { box, text: note, kind } = (value ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(box) || box.length !== 4 || !box.every((n) => Number.isFinite(n))) {
+    throw new Error("box 必須是 4 個數字 [左, 上, 右, 下]");
+  }
+  if (kind !== "fix" && kind !== "confirm") throw new Error("kind 必須是 fix 或 confirm");
+  return { box: box as Mark["box"], text: text(note, "text").slice(0, 200), kind };
+}
+
+function annotateTool(budget: ImageBudget, { render, results }: Annotations): LunaTool {
+  const annotateOne = async (value: unknown): Promise<string> => {
+    const { image: n, marks } = (value ?? {}) as Record<string, unknown>;
+    try {
+      const viewed = budget.viewed[Number(n) - 1];
+      if (!viewed) throw new Error("這次回覆還沒看過這張圖，請先打開");
+      const { name, bytes, mediaType, size } = viewed;
+      if (!size) throw new Error("只能標註 JPG 與 PNG");
+      if (size.width * size.height > MAX_ANNOTATE_PIXELS) throw new Error("圖片太大，無法標註");
+      if (!Array.isArray(marks) || marks.length === 0) throw new Error("marks 必須是非空陣列");
+      // 模型回傳的是縮圖座標，換算回原圖
+      const scale = size.width / shownSize(size).width;
+      const parsed = marks.slice(0, MAX_MARKS).map(parseMark)
+        .map((m) => ({ ...m, box: m.box.map((v) => Math.round(v * scale)) as Mark["box"] }));
+      const title = name.split("/").at(-1)!;
+      results.set(Number(n), await render({ title, ...size, marks: parsed }, bytes, mediaType));
+      return `圖${n}：標註完成，會附在你的回覆後面`;
+    } catch (err) {
+      return `圖${n}：標註失敗，${err instanceof Error ? err.message : err}`;
+    }
+  };
+
+  return {
+    name: "annotate_images",
+    description:
+      "把校稿意見畫到圖上，產生標註圖並自動附在你的回覆後面。只能標這次回覆已經打開的圖。一次把所有要標的圖都傳進來，沒問題的圖不用標。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        images: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              image: { type: "integer", description: "打開圖片時顯示的「圖N」編號" },
+              marks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    box: {
+                      type: "array",
+                      items: { type: "integer" },
+                      description: "問題文字的範圍 [左, 上, 右, 下]，以該圖顯示尺寸的像素為單位，貼齊文字",
+                    },
+                    text: { type: "string", description: "寫在圖下方的意見，例如：「80Gbs」→「80Gbps」" },
+                    kind: { type: "string", enum: ["fix", "confirm"], description: "fix 直接改；confirm 先確認再改" },
+                  },
+                  required: ["box", "text", "kind"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["image", "marks"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["images"],
+      additionalProperties: false,
+    },
+    run: async (input) => {
+      if (!Array.isArray(input.images) || input.images.length === 0) throw new Error("images 必須是非空陣列");
+      const jobs = input.images.slice(0, MAX_IMAGES);
+      const lines: string[] = [];
+      for (let i = 0; i < jobs.length; i += PARALLEL_RENDERS) {
+        lines.push(...await Promise.all(jobs.slice(i, i + PARALLEL_RENDERS).map(annotateOne)));
+      }
+      return lines.join("\n");
+    },
+  };
+}
+
 /** 看圖工具。每次回覆建立一組，圖片額度與已下載的 Dropbox 資料夾只在這次回覆內共用。 */
-export function buildImageTools(chat: ImageSource | undefined): LunaTool[] {
+export function buildImageTools(chat: ImageSource | undefined, annotations?: Annotations): LunaTool[] {
   const budget = new ImageBudget();
   const folders = new Map<string, Promise<DropboxListing>>();
   const open = (raw: unknown) => {
@@ -115,6 +208,7 @@ export function buildImageTools(chat: ImageSource | undefined): LunaTool[] {
       },
     },
   ];
+  if (annotations) tools.push(annotateTool(budget, annotations));
   if (!chat || chat.ids.length === 0) return tools;
 
   tools.push({

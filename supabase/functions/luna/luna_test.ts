@@ -3,10 +3,11 @@ import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows
 import { encrypt, getSignature } from "@wecom/crypto";
 import { createHmac } from "node:crypto";
 import { zipSync } from "fflate";
+import type { AnnotateJob } from "./annotate.ts";
 import { claudeBrain } from "./brain.ts";
 import { parseDropboxUrl } from "./dropbox.ts";
 import { type Deps, handle } from "./handler.ts";
-import { type Block, ImageBudget } from "./images.ts";
+import { type Block, ImageBudget, shownSize } from "./images.ts";
 import { startsWithLuna } from "./line.ts";
 import { buildPrompt } from "./prompt.ts";
 import { buildImageTools, buildTools } from "./tools.ts";
@@ -92,7 +93,7 @@ const lineText = (id: string, text: string, isSelf = false) => ({
   message: { id, type: "text", text, mention: { mentionees: [{ isSelf }] } },
 });
 
-const say = (text: string) => () => Promise.resolve(text);
+const say = (text: string, images: string[] = []) => () => Promise.resolve({ text, images });
 const never = () => Promise.reject(new Error("should not think"));
 
 Deno.test("LINE：簽章錯誤一律拒絕", async () => {
@@ -216,7 +217,7 @@ Deno.test("AI 迴圈：呼叫工具寫入任務後才回覆", async () => {
     },
   });
   const reply = await claudeBrain(client)({ store, inbound, sender: "小明", history: [], knowledge: [] });
-  assertEquals(reply, "已建立 #1");
+  assertEquals(reply, { text: "已建立 #1", images: [] });
   assertEquals(tasks[0].title, "確認包裝稿");
   const result = requests[1].messages.at(-1).content[0];
   assertEquals(result.type, "tool_result");
@@ -321,7 +322,51 @@ Deno.test("LINE：圖片只記錄 ID，引用後可以看，但看不到其他�
     assertEquals(urls, ["https://api-data.line.me/v2/bot/message/77/content"]);
     assertEquals((result as Block[]).filter((b) => b.type === "image").length, 1);
     assertStringIncludes(JSON.stringify(result), "沒有圖片 99");
-    return "ok";
+    return { text: "ok" };
   });
   assertEquals(messages.at(-1)!.content, "ok");
+});
+
+Deno.test("LINE：標註圖第 6 則起分批送出", async () => {
+  const { store, messages } = fakeStore();
+  const urls = [1, 2, 3, 4, 5, 6].map((n) => `https://x/${n}.jpg`);
+  const { calls } = await send(lineRequest([lineText("1", "luna 標註")]), store, say("標好了", urls));
+  const sent = calls.filter((c) => c.url.includes("/message/")).map((c) => [
+    c.url.split("/").at(-1),
+    JSON.parse(c.body).messages.length,
+  ]);
+  assertEquals(sent, [["reply", 5], ["push", 2]]);
+  assertStringIncludes(messages.at(-1)!.content, "已附上 6 張標註圖");
+});
+
+Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張失敗不影響其他張", async () => {
+  assertEquals(shownSize({ width: 1200, height: 1200 }), { width: 1200, height: 1200 });
+  const shown = shownSize({ width: 3000, height: 3000 });
+  assert(shown.width < 2000 && shown.width === shown.height);
+
+  const jobs: AnnotateJob[] = [];
+  const results = new Map<number, string>();
+  const tools = buildImageTools({
+    ids: ["1", "2"],
+    fetch: (id) => Promise.resolve(id === "1" ? jpeg(3000, 3000) : jpeg(1200, 1200)),
+  }, {
+    results,
+    render: (job) => {
+      jobs.push(job);
+      return job.width === 1200 ? Promise.reject(new Error("壞了")) : Promise.resolve("https://x/a.jpg");
+    },
+  });
+  const tool = (name: string) => tools.find((t) => t.name === name)!;
+  const marks = [{ box: [0, 0, shown.width, shown.width / 2], text: "a", kind: "fix" }];
+  const before = await tool("annotate_images").run({ images: [{ image: 1, marks }] });
+  assertStringIncludes(before as string, "還沒看過");
+
+  await tool("view_chat_images").run({ image_ids: ["1", "2"] });
+  const out = await tool("annotate_images").run({
+    images: [{ image: 1, marks }, { image: 2, marks }, { image: 1, marks: [{ box: [1], text: "a", kind: "fix" }] }],
+  });
+  assertEquals(jobs[0].marks[0].box, [0, 0, 3000, 1500]);
+  assertEquals([...results], [[1, "https://x/a.jpg"]]);
+  assertStringIncludes(out as string, "圖2：標註失敗，壞了");
+  assertStringIncludes(out as string, "box 必須是");
 });

@@ -23,7 +23,7 @@ function mediaType(b: Uint8Array): MediaType | undefined {
 }
 
 /** 只解析 JPEG 與 PNG 的尺寸；其他格式回傳 undefined。 */
-export function dimensions(b: Uint8Array): { width: number; height: number } | undefined {
+export function dimensions(b: Uint8Array): Size | undefined {
   const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const type = mediaType(b);
   if (type === "image/png" && b.length >= 24) return { width: view.getUint32(16), height: view.getUint32(20) };
@@ -44,19 +44,48 @@ export function dimensions(b: Uint8Array): { width: number; height: number } | u
   }
 }
 
-/** Claude 會把超過 2576 px 或 4784 視覺 token 的圖縮小，小字可能因此看不清。 */
-function isDownscaled({ width, height }: { width: number; height: number }): boolean {
-  return Math.max(width, height) > 2576 || Math.ceil(width / 28) * Math.ceil(height / 28) > 4784;
+export interface Size {
+  width: number;
+  height: number;
+}
+
+/** Claude 實際看到的尺寸：單邊上限 2576 px、4784 視覺 token，超過會等比縮小。座標以此為準。 */
+export function shownSize({ width, height }: Size): Size {
+  const cells = (n: number) => Math.ceil(n / 28);
+  const fits = (w: number, h: number) =>
+    cells(w) * 28 <= 2576 && cells(h) * 28 <= 2576 && cells(w) * cells(h) <= 4784;
+  if (fits(width, height)) return { width, height };
+  if (height > width) {
+    const flipped = shownSize({ width: height, height: width });
+    return { width: flipped.height, height: flipped.width };
+  }
+  const heightFor = (w: number) => Math.max(Math.round(w * height / width), 1);
+  let lo = 1, hi = width;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (fits(mid, heightFor(mid))) lo = mid;
+    else hi = mid;
+  }
+  return { width: lo, height: heightFor(lo) };
+}
+
+export interface ViewedImage {
+  name: string;
+  bytes: Uint8Array;
+  mediaType: MediaType;
+  /** GIF 與 WebP 不解析尺寸，因此不能標註 */
+  size?: Size;
 }
 
 /** 控管一次回覆能看的圖片量。不能看的圖會說明原因，讓 LUNA 如實回報。 */
 export class ImageBudget {
-  #count = 0;
+  /** 這次回覆看過的圖，編號從 1 開始 */
+  readonly viewed: ViewedImage[] = [];
   #bytes = 0;
 
   /** 下載前先檢查，避免白抓 */
   get full(): boolean {
-    return this.#count >= MAX_IMAGES;
+    return this.viewed.length >= MAX_IMAGES;
   }
 
   add(name: string, bytes: Uint8Array): Block[] {
@@ -69,11 +98,15 @@ export class ImageBudget {
       return skip(`尺寸 ${size.width}x${size.height} 超過 ${MAX_EDGE} px，請改看分張圖`);
     }
     if (this.full || this.#bytes + bytes.length > MAX_TOTAL_BYTES) return skip("這次回覆的圖片量已達上限");
-    this.#count++;
+    this.viewed.push({ name, bytes, mediaType: type, size });
     this.#bytes += bytes.length;
-    const note = size && isDownscaled(size) ? "（原圖較大，已自動縮小，小字可能看不清）" : "";
+    const shown = size && shownSize(size);
+    const label = [
+      `圖${this.viewed.length}：${name}`,
+      shown ? `（${shown.width}x${shown.height}` + (shown.width < size.width ? "，已自動縮小，小字可能看不清）" : "）") : "",
+    ].join("");
     return [
-      { type: "text", text: `${name}${note}` },
+      { type: "text", text: label },
       { type: "image", source: { type: "base64", media_type: type, data: Buffer.from(bytes).toString("base64") } },
     ];
   }

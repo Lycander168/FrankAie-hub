@@ -1,6 +1,6 @@
 import { type LineEvent, parseLine, verifyLine } from "./line.ts";
 import { decryptWecom, parseWecom, verifyWecom } from "./wecom.ts";
-import type { ChatLine, GroupStore, Inbound, OpenStore } from "./types.ts";
+import type { ChatLine, GroupStore, Inbound, OpenStore, Reply } from "./types.ts";
 
 const HISTORY_LIMIT = 60;
 const MAX_REPLIES_PER_HOUR = 60;
@@ -12,7 +12,7 @@ export type Think = (ctx: {
   sender: string;
   history: ChatLine[];
   knowledge: { topic: string; content: string }[];
-}) => Promise<string>;
+}) => Promise<Reply>;
 
 export interface Deps {
   openStore: OpenStore;
@@ -26,7 +26,7 @@ export interface Deps {
 export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
   const store = deps.openStore(inbound.platform, inbound.groupId);
   if (!(await store.isApproved())) {
-    if (inbound.addressed) await inbound.reply("這個群組還沒啟用 LUNA，請管理員先核准。");
+    if (inbound.addressed) await inbound.reply({ text: "這個群組還沒啟用 LUNA，請管理員先核准。" });
     return;
   }
 
@@ -47,20 +47,26 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
   if (!isNew || !inbound.addressed) return;
 
   if (await store.repliesInLastHour() >= MAX_REPLIES_PER_HOUR) {
-    await inbound.reply("我這小時的回覆次數到上限了，請稍後再找我。");
+    await inbound.reply({ text: "我這小時的回覆次數到上限了，請稍後再找我。" });
     return;
   }
 
-  let reply: string;
+  let reply: Reply;
   try {
     reply = await deps.think({ store, inbound, sender, history, knowledge: await store.knowledge() });
   } catch (err) {
     console.error("LUNA failed:", err);
-    await inbound.reply("我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。");
+    await inbound.reply({ text: "我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。" });
     return;
   }
   await inbound.reply(reply);
-  await store.saveMessage(`luna:${inbound.messageId}`, "LUNA", reply.slice(0, MAX_STORED_CHARS), true);
+  const attached = reply.images?.length ? `（已附上 ${reply.images.length} 張標註圖）\n` : "";
+  await store.saveMessage(
+    `luna:${inbound.messageId}`,
+    "LUNA",
+    (attached + reply.text).slice(0, MAX_STORED_CHARS),
+    true,
+  );
   await store.purgeOldMessages();
 }
 

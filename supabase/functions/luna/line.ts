@@ -6,6 +6,7 @@ import { IMAGE_MARK, type Inbound } from "./types.ts";
 const API = "https://api.line.me/v2/bot";
 const DATA_API = "https://api-data.line.me/v2/bot";
 const MAX_TEXT = 4900; // LINE 單則上限 5000 字元
+const MAX_BUBBLES = 5; // 每次請求最多 5 則
 
 export function verifyLine(body: string, signature: string | null, secret: string): boolean {
   if (!signature) return false;
@@ -81,8 +82,14 @@ export function parseLine(event: LineEvent, token: string): Inbound | null {
       const res = await call(token, `/group/${groupId}/member/${userId}`);
       return (await res.json()).displayName;
     },
-    reply: async (text) => {
-      const messages = [{ type: "text", text: text.slice(0, MAX_TEXT) }];
+    reply: async ({ text, images = [] }) => {
+      const all = [
+        { type: "text", text: text.slice(0, MAX_TEXT) },
+        ...images.map((url) => ({ type: "image", originalContentUrl: url, previewImageUrl: url })),
+      ];
+      const push = (messages: unknown[]) =>
+        call(token, "/message/push", { method: "POST", body: JSON.stringify({ to: groupId, messages }) });
+      const messages = all.slice(0, MAX_BUBBLES);
       try {
         await call(token, "/message/reply", {
           method: "POST",
@@ -91,11 +98,10 @@ export function parseLine(event: LineEvent, token: string): Inbound | null {
       } catch (err) {
         // reply token 約 1 分鐘失效；逾時改用 push（會計入 LINE 訊息額度）
         console.warn("LINE reply failed, falling back to push:", String(err));
-        await call(token, "/message/push", {
-          method: "POST",
-          body: JSON.stringify({ to: groupId, messages }),
-        });
+        await push(messages);
       }
+      // reply token 只能用一次，第 6 則起用 push
+      for (let i = MAX_BUBBLES; i < all.length; i += MAX_BUBBLES) await push(all.slice(i, i + MAX_BUBBLES));
     },
   };
 }
