@@ -49,6 +49,14 @@ export interface Task {
 
 export type TaskPatch = Partial<Omit<Task, "id">>;
 
+/** 產生過的標註圖 */
+export interface Annotation {
+  id: number;
+  name: string;
+  url: string;
+  created_at: string;
+}
+
 /** 所有方法都綁定單一群組，模型無法指定其他群組。 */
 export interface GroupStore {
   /** 首次見到的群組會登記為未核准 */
@@ -62,7 +70,10 @@ export interface GroupStore {
   listTasks(includeClosed: boolean): Promise<Task[]>;
   updateTask(id: number, patch: TaskPatch): Promise<Task | null>;
   knowledge(): Promise<{ topic: string; content: string }[]>;
-  purgeOldMessages(): Promise<void>;
+  saveAnnotation(name: string, url: string): Promise<void>;
+  /** 舊到新 */
+  listAnnotations(): Promise<Annotation[]>;
+  purgeExpired(): Promise<void>;
 }
 
 export type OpenStore = (platform: Platform, groupId: string) => GroupStore;

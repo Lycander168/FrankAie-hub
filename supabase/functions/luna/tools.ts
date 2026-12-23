@@ -1,6 +1,7 @@
-import type { Annotate, Mark } from "./annotate.ts";
 import { type DropboxListing, openDropbox } from "./dropbox.ts";
 import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
+import { clock } from "./prompt.ts";
+import type { Mark, Renderer } from "./render.ts";
 import { TASK_STATUSES } from "./types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
 
@@ -57,7 +58,9 @@ export interface ImageSource {
 }
 
 export interface Annotations {
-  render: Annotate;
+  render: Renderer["annotate"];
+  /** 記下來，之後才能整理成 PDF */
+  save: GroupStore["saveAnnotation"];
   /** 圖片編號 → 標註圖網址，回覆時一併送出 */
   results: Map<number, string>;
 }
@@ -75,7 +78,7 @@ function parseMark(value: unknown): Mark {
   return { box: box as Mark["box"], text: text(note, "text").slice(0, 200), kind };
 }
 
-function annotateTool(budget: ImageBudget, { render, results }: Annotations): LunaTool {
+function annotateTool(budget: ImageBudget, { render, save, results }: Annotations): LunaTool {
   const annotateOne = async (value: unknown): Promise<string> => {
     const { image: n, marks } = (value ?? {}) as Record<string, unknown>;
     try {
@@ -90,7 +93,9 @@ function annotateTool(budget: ImageBudget, { render, results }: Annotations): Lu
       const parsed = marks.slice(0, MAX_MARKS).map(parseMark)
         .map((m) => ({ ...m, box: m.box.map((v) => Math.round(v * scale)) as Mark["box"] }));
       const title = name.split("/").at(-1)!;
-      results.set(Number(n), await render({ title, ...size, marks: parsed }, bytes, mediaType));
+      const url = await render({ title, ...size, marks: parsed }, bytes, mediaType);
+      results.set(Number(n), url);
+      await save(title, url).catch((err) => console.error("save annotation failed:", err));
       return `圖${n}：標註完成，會附在你的回覆後面`;
     } catch (err) {
       return `圖${n}：標註失敗，${err instanceof Error ? err.message : err}`;
@@ -242,6 +247,78 @@ export function buildImageTools(chat: ImageSource | undefined, annotations?: Ann
     },
   });
   return tools;
+}
+
+const MAX_PDF_IMAGES = 40;
+
+/** 產生的 PDF 會以「標題＋連結」放進 results，由回覆附上。 */
+export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], results: string[]): LunaTool[] {
+  return [
+    {
+      name: "list_annotated_images",
+      description: "列出本群組近 30 天產生的標註圖，含這次回覆剛做好的，舊到新，每張有編號、檔名與產生時間。",
+      inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+      run: async () => {
+        const rows = await store.listAnnotations();
+        if (rows.length === 0) return "本群組沒有標註圖";
+        return rows.map((r) => `${r.id}. ${r.name}（${clock(new Date(r.created_at))}）`).join("\n");
+      },
+    },
+    {
+      name: "create_pdf",
+      description:
+        `產生一份 PDF：前面是文字稿，後面每頁一張標註圖。連結會自動附在你的回覆前面。最多 ${MAX_PDF_IMAGES} 張圖。`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "文件標題" },
+          sections: {
+            type: "array",
+            description: "文字稿，依序排列",
+            items: {
+              type: "object",
+              properties: {
+                heading: { type: "string", description: "小標題" },
+                lines: { type: "array", items: { type: "string" }, description: "每項一行，純文字，不加項目符號" },
+              },
+              required: ["heading", "lines"],
+              additionalProperties: false,
+            },
+          },
+          image_ids: {
+            type: "array",
+            items: { type: "integer" },
+            description: "list_annotated_images 給的編號，依此順序排頁；不放圖就給空陣列",
+          },
+        },
+        required: ["title", "sections", "image_ids"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const title = text(input.title, "title").slice(0, 100);
+        if (!Array.isArray(input.sections)) throw new Error("sections 必須是陣列");
+        const sections = input.sections.map((s) => {
+          if (!Array.isArray(s?.lines) || !s.lines.every((l: unknown) => typeof l === "string")) {
+            throw new Error("lines 必須是文字陣列");
+          }
+          return { heading: text(s.heading, "heading"), lines: s.lines.filter((l: string) => l.trim()) };
+        });
+        const ids = Array.isArray(input.image_ids) ? [...new Set(input.image_ids)] : [];
+        if (sections.length === 0 && ids.length === 0) throw new Error("PDF 沒有內容");
+        if (ids.length > MAX_PDF_IMAGES) throw new Error(`一份 PDF 最多 ${MAX_PDF_IMAGES} 張圖，請分成多份`);
+        const rows = ids.length > 0 ? await store.listAnnotations() : [];
+        const images = ids.map((id) => {
+          const row = rows.find((r) => r.id === id);
+          if (!row) throw new Error(`本群組沒有編號 ${id} 的標註圖`);
+          return row.url;
+        });
+        const url = await render({ title, date: clock(new Date()).slice(0, 10), sections, images });
+        // LINE 內建瀏覽器開 PDF 不穩定，這個參數會改用手機預設瀏覽器
+        results.push(`${title}（PDF）\n${url}?openExternalBrowser=1`);
+        return `PDF 已產生，含 ${sections.length} 節文字、${images.length} 張標註圖`;
+      },
+    },
+  ];
 }
 
 /** 丟出的錯誤會由 tool runner 轉成 is_error 結果，讓模型自行修正或如實回報。 */

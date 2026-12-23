@@ -67,7 +67,7 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
     (attached + reply.text).slice(0, MAX_STORED_CHARS),
     true,
   );
-  await store.purgeOldMessages();
+  await store.purgeExpired();
 }
 
 function run(deps: Deps, work: () => Promise<void>) {

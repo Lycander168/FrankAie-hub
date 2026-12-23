@@ -25,6 +25,7 @@ LINE 群組 ──────┐
 - 可產生**標註圖**：在圖上框出問題、下方列出校稿意見，直接傳回群組。框的位置由 AI 判斷，可能有偏差；不會修改原圖。支援 JPG、PNG。
   - LINE 只接受公開網址的圖片，因此標註圖放在公開 bucket `luna-annotated`，檔名隨機、無法列出，但拿到網址的人都能開啟。約 30 天後清除。
   - 前 4 張隨回覆送出，不計 LINE 訊息額度；超過的部分用 push，會計入額度。
+- 可產生 **PDF**：文字稿（可複製）加上本群組近 30 天的標註圖，每張一頁，最多 40 張。LINE 官方帳號不能傳檔案，所以回覆的是下載連結；拿到連結的人都能開啟，約 30 天後失效。
 - 不讀 PDF、PPT、Excel、影片、語音，也不會主動發提醒。
 - 對話保留 30 天，每次回覆後清除過期訊息。LINE 收回的訊息會同步刪除。
 - 每個群組每小時最多回覆 60 次，避免費用失控。
@@ -41,7 +42,7 @@ LINE 群組 ──────┐
    | `WECOM_BOT_TOKEN`、`WECOM_BOT_AES_KEY` | 企業微信智能機器人的 API 模式設定頁 |
 
    只設定其中一個平台也能運作。
-3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render --use-api`。`luna-render` 負責畫標註圖，只接受 `luna` 內部呼叫。
+3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf --use-api`。`luna-render` 負責畫標註圖、`luna-pdf` 負責排版 PDF，都只接受 `luna` 內部呼叫。
 4. **接 LINE**：建議另開一個內部專用官方帳號，不要用對客戶的帳號。
    - Webhook URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/line`，並開啟 Use webhook。
    - 開啟 Allow bot to join group chats，關閉自動回應訊息。
@@ -56,7 +57,7 @@ LINE 群組 ──────┐
 ## 開發
 
 ```bash
-cd supabase/functions/luna        # 或 luna-render
+cd supabase/functions/luna        # 或 luna-render、luna-pdf
 deno check *.ts
 deno test --allow-env --allow-read --allow-sys
 ```

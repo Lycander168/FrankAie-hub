@@ -3,15 +3,15 @@ import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows
 import { encrypt, getSignature } from "@wecom/crypto";
 import { createHmac } from "node:crypto";
 import { zipSync } from "fflate";
-import type { AnnotateJob } from "./annotate.ts";
 import { claudeBrain } from "./brain.ts";
 import { parseDropboxUrl } from "./dropbox.ts";
 import { type Deps, handle } from "./handler.ts";
 import { type Block, ImageBudget, shownSize } from "./images.ts";
 import { startsWithLuna } from "./line.ts";
 import { buildPrompt } from "./prompt.ts";
-import { buildImageTools, buildTools } from "./tools.ts";
-import type { ChatLine, GroupStore, Inbound, Task } from "./types.ts";
+import type { AnnotateJob, PdfJob } from "./render.ts";
+import { buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
+import type { Annotation, ChatLine, GroupStore, Inbound, Task } from "./types.ts";
 
 const SECRET = "line-secret";
 const WECOM_TOKEN = "wecom-token";
@@ -20,6 +20,7 @@ const AES_KEY = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 function fakeStore(approved = true) {
   const messages: (ChatLine & { id: string })[] = [];
   const tasks: Task[] = [];
+  const annotations: Annotation[] = [];
   const store: GroupStore = {
     isApproved: () => Promise.resolve(approved),
     saveMessage: (id, sender, content, isLuna) => {
@@ -45,7 +46,12 @@ function fakeStore(approved = true) {
       return Promise.resolve(task ? Object.assign(task, patch) : null);
     },
     knowledge: () => Promise.resolve([]),
-    purgeOldMessages: () => Promise.resolve(),
+    saveAnnotation: (name, url) => {
+      annotations.push({ id: annotations.length + 1, name, url, created_at: "2026-12-23T03:52:00Z" });
+      return Promise.resolve();
+    },
+    listAnnotations: () => Promise.resolve(annotations),
+    purgeExpired: () => Promise.resolve(),
   };
   return { store, messages, tasks };
 }
@@ -345,12 +351,14 @@ Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張
   assert(shown.width < 2000 && shown.width === shown.height);
 
   const jobs: AnnotateJob[] = [];
+  const { store } = fakeStore();
   const results = new Map<number, string>();
   const tools = buildImageTools({
     ids: ["1", "2"],
     fetch: (id) => Promise.resolve(id === "1" ? jpeg(3000, 3000) : jpeg(1200, 1200)),
   }, {
     results,
+    save: store.saveAnnotation,
     render: (job) => {
       jobs.push(job);
       return job.width === 1200 ? Promise.reject(new Error("壞了")) : Promise.resolve("https://x/a.jpg");
@@ -367,6 +375,30 @@ Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張
   });
   assertEquals(jobs[0].marks[0].box, [0, 0, 3000, 1500]);
   assertEquals([...results], [[1, "https://x/a.jpg"]]);
+  assertEquals((await store.listAnnotations()).map((a) => [a.name, a.url]), [["圖片 1", "https://x/a.jpg"]]);
   assertStringIncludes(out as string, "圖2：標註失敗，壞了");
   assertStringIncludes(out as string, "box 必須是");
+});
+
+Deno.test("PDF：依指定順序放入本群組的標註圖，連結附在回覆前面", async () => {
+  const { store } = fakeStore();
+  await store.saveAnnotation("G5_01.jpg", "https://x/1.jpg");
+  await store.saveAnnotation("G5_03.jpg", "https://x/3.jpg");
+  const jobs: PdfJob[] = [];
+  const results: string[] = [];
+  const [list, create] = buildPdfTools(store, (job) => {
+    jobs.push(job);
+    return Promise.resolve("https://x/a.pdf");
+  }, results);
+
+  assertStringIncludes(await list.run({}) as string, "2. G5_03.jpg（2026-12-23 11:52）");
+  const sections = [{ heading: "G5", lines: ["03：句尾加「？」"] }];
+  await create.run({ title: "校稿", sections, image_ids: [2, 1] });
+  assertEquals(jobs[0].images, ["https://x/3.jpg", "https://x/1.jpg"]);
+  assertEquals(jobs[0].sections, sections);
+  assertEquals(results, ["校稿（PDF）\nhttps://x/a.pdf?openExternalBrowser=1"]);
+
+  await assertRejects(() => create.run({ title: "校稿", sections, image_ids: [9] }), Error, "沒有編號 9");
+  await assertRejects(() => create.run({ title: "校稿", sections: [], image_ids: [] }), Error, "沒有內容");
+  assertEquals(results.length, 1);
 });

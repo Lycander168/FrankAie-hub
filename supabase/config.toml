@@ -3,7 +3,11 @@
 verify_jwt = false
 import_map = "./functions/luna/deno.json"
 
-# 只接受 luna 以 service role 金鑰呼叫，由函式自行驗證。
+# 以下兩個只接受 luna 以 service role 金鑰呼叫，由函式自行驗證。
 [functions.luna-render]
 verify_jwt = false
 import_map = "./functions/luna-render/deno.json"
+
+[functions.luna-pdf]
+verify_jwt = false
+import_map = "./functions/luna-pdf/deno.json"

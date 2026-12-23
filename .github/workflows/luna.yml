@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        function: [luna, luna-render]
+        function: [luna, luna-render, luna-pdf]
     defaults:
       run:
         working-directory: supabase/functions/${{ matrix.function }}

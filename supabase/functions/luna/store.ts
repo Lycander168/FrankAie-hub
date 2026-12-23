@@ -76,11 +76,22 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
       async knowledge() {
         return check(await sb.from("luna_knowledge").select("topic, content").order("topic")) ?? [];
       },
-      async purgeOldMessages() {
+      async saveAnnotation(name, url) {
+        check(await sb.from("luna_annotations").insert({ ...group, name, url }));
+      },
+      async listAnnotations() {
+        const rows = check(
+          await sb.from("luna_annotations").select("id, name, url, created_at")
+            .match(group).order("id", { ascending: false }).limit(100),
+        );
+        return (rows ?? []).reverse();
+      },
+      async purgeExpired() {
         const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString();
         check(await sb.from("luna_messages").delete().lt("created_at", cutoff));
+        check(await sb.from("luna_annotations").delete().lt("created_at", cutoff));
 
-        // 標註圖依日期分資料夾，每次清掉最舊的一個過期資料夾
+        // 標註圖與 PDF 依日期分資料夾，每次清掉最舊的一個過期資料夾
         const bucket = sb.storage.from("luna-annotated");
         const oldest = check(await bucket.list("", { limit: 1, sortBy: { column: "name", order: "asc" } }))?.[0]?.name;
         if (oldest && oldest < cutoff.slice(0, 10)) {

@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import type { Annotate } from "./annotate.ts";
-import { buildImageTools, buildTools } from "./tools.ts";
+import type { Renderer } from "./render.ts";
+import { buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
 import { buildPrompt, SYSTEM_PROMPT } from "./prompt.ts";
 import type { Think } from "./handler.ts";
 import { IMAGE_MARK } from "./types.ts";
@@ -9,7 +9,7 @@ import { IMAGE_MARK } from "./types.ts";
 const MODEL = "claude-opus-5-6";
 const DEADLINE_MS = 110_000; // Supabase 免費方案的函式上限是 150 秒
 
-export function claudeBrain(client: Anthropic, annotate?: Annotate): Think {
+export function claudeBrain(client: Anthropic, renderer?: Renderer): Think {
   return async ({ store, inbound, sender, history, knowledge }) => {
     const system = knowledge.length === 0
       ? SYSTEM_PROMPT
@@ -19,12 +19,14 @@ export function claudeBrain(client: Anthropic, annotate?: Annotate): Think {
     const imageIds = history.filter((m) => m.content === IMAGE_MARK && !m.isLuna).map((m) => m.id);
     const { fetchImage } = inbound;
     const annotated = new Map<number, string>();
+    const pdfs: string[] = [];
     const tools = [
       ...buildTools(store, sender),
       ...buildImageTools(
         fetchImage && { ids: imageIds, fetch: fetchImage },
-        annotate && { render: annotate, results: annotated },
+        renderer && { render: renderer.annotate, save: store.saveAnnotation, results: annotated },
       ),
+      ...(renderer ? buildPdfTools(store, renderer.pdf, pdfs) : []),
     ];
     // 聊天重視速度；可能要看圖校稿時多花一點時間，換取準確度
     const mayViewImages = imageIds.length > 0 ||
@@ -49,6 +51,6 @@ export function claudeBrain(client: Anthropic, annotate?: Annotate): Think {
     }
     const text = message.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("").trim();
     if (!text) throw new Error("Claude returned no text");
-    return { text, images: [...annotated.values()] };
+    return { text: [...pdfs, text].join("\n\n"), images: [...annotated.values()] };
   };
 }

@@ -1,8 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@supabase/supabase-js";
-import { remoteAnnotate } from "./annotate.ts";
 import { claudeBrain } from "./brain.ts";
 import { type Deps, handle } from "./handler.ts";
+import { remoteRenderer } from "./render.ts";
 import { supabaseStore } from "./store.ts";
 
 declare const EdgeRuntime: { waitUntil(work: Promise<unknown>): void };
@@ -34,7 +34,7 @@ const deps: Deps = {
   ),
   think: claudeBrain(
     new Anthropic({ apiKey: required("ANTHROPIC_API_KEY"), maxRetries: 1 }),
-    remoteAnnotate(url, serviceKey),
+    remoteRenderer(url, serviceKey),
   ),
   background: (work) => EdgeRuntime.waitUntil(work),
   line: line && { secret: line[0], token: line[1] },
