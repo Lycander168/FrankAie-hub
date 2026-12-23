@@ -244,7 +244,7 @@ function jpeg(width: number, height: number): Uint8Array<ArrayBuffer> {
 
 const FOLDER = "https://www.dropbox.com/scl/fo/abc/xyz?rlkey=k&dl=0";
 
-async function withFetch<T>(reply: (url: string) => { body: Uint8Array<ArrayBuffer>; url?: string; type?: string }, fn: () => Promise<T>) {
+async function withFetch<T>(reply: (url: string) => { body: BodyInit; url?: string; type?: string }, fn: () => Promise<T>) {
   const urls: string[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (input) => {
@@ -552,4 +552,26 @@ Deno.test("Dropbox 授權：沒有有效 state 不能連線，state 只能用一
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+Deno.test("Dropbox 資料夾過大時說明原因，不重複下載，也不影響下一個連結", async () => {
+  const zip = zipSync({ "主圖.jpg": jpeg(100, 100) }) as Uint8Array<ArrayBuffer>;
+  const [list] = buildImageTools(undefined);
+  const BIG = "https://www.dropbox.com/scl/fo/big/x?rlkey=1";
+  // 沒有 content-length，跟 Dropbox 壓縮資料夾時一樣，只能邊收邊擋
+  const endless = () =>
+    new ReadableStream<Uint8Array>({ pull: (c) => c.enqueue(new Uint8Array(1_000_000)) });
+  const { result, urls } = await withFetch(
+    (url) => ({ body: url.includes("/big/") ? endless() : zip }),
+    async () => [
+      await Promise.allSettled([list.run({ url: BIG }), list.run({ url: BIG })]),
+      await list.run({ url: FOLDER }),
+    ],
+  );
+  for (const r of result[0] as PromiseSettledResult<unknown>[]) {
+    assertEquals(r.status, "rejected");
+    assertStringIncludes(String((r as PromiseRejectedResult).reason), "超過 80 MB");
+  }
+  assertStringIncludes(result[1] as string, "主圖.jpg");
+  assertEquals(urls.length, 2);
 });

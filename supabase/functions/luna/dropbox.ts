@@ -39,19 +39,20 @@ async function download(url: string): Promise<{ bytes: Uint8Array; name: string 
     await res.body?.cancel();
     throw new Error(`Dropbox 沒有提供檔案（HTTP ${res.status}）。連結可能已失效、需要登入或密碼，或關閉了下載`);
   }
-  const chunks: Uint8Array[] = [];
+  const tooLarge = `連結內容超過 ${MAX_DOWNLOAD / 1_000_000} MB，沒有讀取。請改貼裡面只有圖片的子資料夾，或單張圖的連結`;
+  if (Number(res.headers.get("content-length")) > MAX_DOWNLOAD) {
+    await res.body.cancel();
+    throw new Error(tooLarge);
+  }
+  // 每個網路封包都佔一整塊 64 KB 緩衝區，留著封包會用掉數倍記憶體，所以收到就複製進同一塊
+  const buffer = new Uint8Array(MAX_DOWNLOAD);
   let total = 0;
   for await (const chunk of res.body) {
+    if (total + chunk.length > MAX_DOWNLOAD) throw new Error(tooLarge);
+    buffer.set(chunk, total);
     total += chunk.length;
-    if (total > MAX_DOWNLOAD) throw new Error("資料夾超過 80 MB，請改貼較小的子資料夾連結");
-    chunks.push(chunk);
   }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
+  const bytes = buffer.subarray(0, total);
   const encoded = res.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   return { bytes, name: encoded ? decodeURIComponent(encoded) : "Dropbox 檔案" };
 }

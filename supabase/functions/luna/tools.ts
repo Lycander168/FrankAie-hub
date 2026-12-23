@@ -1,5 +1,5 @@
 import { type DropboxAccount, type DropboxFile, MAX_FILE_BYTES } from "./account.ts";
-import { type DropboxListing, openDropbox } from "./dropbox.ts";
+import { type DropboxListing, openDropbox, parseDropboxUrl } from "./dropbox.ts";
 import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
 import { clock } from "./prompt.ts";
 import type { Mark, Renderer } from "./render.ts";
@@ -158,16 +158,28 @@ function annotateTool(budget: ImageBudget, { render, save, results }: Annotation
 /** 看圖工具。每次回覆建立一組，圖片額度與已下載的 Dropbox 資料夾只在這次回覆內共用。 */
 export function buildImageTools(chat: ImageSource | undefined, annotations?: Annotations): LunaTool[] {
   const budget = new ImageBudget();
-  const folders = new Map<string, Promise<DropboxListing>>();
-  const open = (raw: unknown) => {
-    const url = text(raw, "url");
-    if (!folders.has(url)) {
-      folders.set(url, openDropbox(url).catch((err) => {
+  // 依序下載，而且只保留最近一個資料夾：兩個同時放會超過函式記憶體
+  let opened: { url: string; listing: DropboxListing } | undefined;
+  const failed = new Map<string, unknown>();
+  let queue: Promise<unknown> = Promise.resolve();
+  const open = (raw: unknown): Promise<DropboxListing> => {
+    const { url } = parseDropboxUrl(text(raw, "url"));
+    const job = queue.then(async () => {
+      if (failed.has(url)) throw failed.get(url);
+      if (opened?.url === url) return opened.listing;
+      opened = undefined;
+      try {
+        const listing = await openDropbox(url);
+        opened = { url, listing };
+        return listing;
+      } catch (err) {
         console.warn("Dropbox failed:", String(err));
+        failed.set(url, err);
         throw err;
-      }));
-    }
-    return folders.get(url)!;
+      }
+    });
+    queue = job.catch(() => {});
+    return job;
   };
   const URL_FIELD = { type: "string", description: "對話中出現的完整 Dropbox 分享連結，包含 rlkey" };
 
