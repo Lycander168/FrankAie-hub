@@ -1,8 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Buffer } from "node:buffer";
-import type { Inbound } from "./types.ts";
+import { MAX_IMAGE_BYTES } from "./images.ts";
+import { IMAGE_MARK, type Inbound } from "./types.ts";
 
 const API = "https://api.line.me/v2/bot";
+const DATA_API = "https://api-data.line.me/v2/bot";
 const MAX_TEXT = 4900; // LINE 單則上限 5000 字元
 
 export function verifyLine(body: string, signature: string | null, secret: string): boolean {
@@ -26,6 +28,8 @@ export interface LineEvent {
     id: string;
     type: string;
     text?: string;
+    quotedMessageId?: string;
+    contentProvider?: { type: string };
     mention?: { mentionees?: { isSelf?: boolean }[] };
   };
   unsend?: { messageId: string };
@@ -41,10 +45,24 @@ async function call(token: string, path: string, init: RequestInit = {}): Promis
   return res;
 }
 
+async function fetchImage(token: string, messageId: string): Promise<Uint8Array> {
+  const res = await fetch(`${DATA_API}/message/${encodeURIComponent(messageId)}/content`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (res.status !== 200 || Number(res.headers.get("content-length")) > MAX_IMAGE_BYTES) {
+    await res.body?.cancel();
+    throw new Error(res.status === 200 ? "圖片超過 7 MB" : `LINE 已無法提供這張圖片（HTTP ${res.status}）`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
 export function parseLine(event: LineEvent, token: string): Inbound | null {
   const { source, message, replyToken } = event;
   if (event.type !== "message" || source?.type !== "group" || !source.groupId) return null;
-  if (message?.type !== "text" || !message.text) return null;
+  const isImage = message?.type === "image" && message.contentProvider?.type === "line";
+  const text = isImage ? IMAGE_MARK : message?.type === "text" ? message.text : undefined;
+  if (!message || !text) return null;
   const groupId = source.groupId;
   const userId = source.userId;
 
@@ -53,8 +71,10 @@ export function parseLine(event: LineEvent, token: string): Inbound | null {
     groupId,
     messageId: message.id,
     senderId: userId,
-    text: message.text,
-    addressed: startsWithLuna(message.text) ||
+    text,
+    quotedId: message.quotedMessageId,
+    fetchImage: (id) => fetchImage(token, id),
+    addressed: startsWithLuna(text) ||
       (message.mention?.mentionees?.some((m) => m.isSelf) ?? false),
     senderName: async () => {
       if (!userId) return undefined;

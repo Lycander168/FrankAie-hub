@@ -35,10 +35,11 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
       },
       async history(limit) {
         const rows = check(
-          await sb.from("luna_messages").select("sender, is_luna, content, created_at")
+          await sb.from("luna_messages").select("message_id, sender, is_luna, content, created_at")
             .match(group).order("id", { ascending: false }).limit(limit),
         );
         return (rows ?? []).reverse().map((r) => ({
+          id: r.message_id,
           sender: r.sender,
           isLuna: r.is_luna,
           content: r.content,

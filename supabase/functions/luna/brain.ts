@@ -1,8 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import { buildTools } from "./tools.ts";
+import { buildImageTools, buildTools } from "./tools.ts";
 import { buildPrompt, SYSTEM_PROMPT } from "./prompt.ts";
 import type { Think } from "./handler.ts";
+import { IMAGE_MARK } from "./types.ts";
 
 const MODEL = "claude-opus-5-6";
 const DEADLINE_MS = 110_000; // Supabase 免費方案的函式上限是 150 秒
@@ -14,17 +15,27 @@ export function claudeBrain(client: Anthropic): Think {
       : `${SYSTEM_PROMPT}\n\n# 公司資料\n` +
         knowledge.map((k) => `## ${k.topic}\n${k.content}`).join("\n\n");
 
+    const imageIds = history.filter((m) => m.content === IMAGE_MARK && !m.isLuna).map((m) => m.id);
+    const { fetchImage } = inbound;
+    const tools = [
+      ...buildTools(store, sender),
+      ...buildImageTools(fetchImage && { ids: imageIds, fetch: fetchImage }),
+    ];
+    // 聊天重視速度；可能要看圖校稿時多花一點時間，換取準確度
+    const mayViewImages = imageIds.length > 0 ||
+      [inbound.text, ...history.map((m) => m.content)].some((t) => t.includes("dropbox.com/"));
+
     const message = await client.beta.messages.toolRunner({
       model: MODEL,
       max_tokens: 8000,
       max_iterations: 6,
-      output_config: { effort: "low" }, // 聊天室重視回覆速度
+      output_config: { effort: mayViewImages ? "medium" : "low" },
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
       cache_control: { type: "ephemeral" },
       system,
       // deno-lint-ignore no-explicit-any
-      tools: buildTools(store, sender).map((t) => betaTool(t as any)),
+      tools: tools.map((t) => betaTool(t as any)),
       messages: [{ role: "user", content: buildPrompt(inbound, sender, history, new Date()) }],
     }, { signal: AbortSignal.timeout(DEADLINE_MS) });
 

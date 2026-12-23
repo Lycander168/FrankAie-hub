@@ -13,9 +13,17 @@ export interface Inbound {
   reply: (text: string) => Promise<void>;
   /** 查顯示名稱；查不到時丟錯或回 undefined 皆可 */
   senderName: () => Promise<string | undefined>;
+  /** 引用回覆的那則訊息 */
+  quotedId?: string;
+  /** 下載群組內某則圖片訊息；平台不支援時沒有這個方法 */
+  fetchImage?: (messageId: string) => Promise<Uint8Array>;
 }
 
+/** 圖片訊息存成這段文字，圖檔本身不落地，需要時才向平台下載。 */
+export const IMAGE_MARK = "[圖片]";
+
 export interface ChatLine {
+  id: string;
   sender: string;
   isLuna: boolean;
   content: string;
