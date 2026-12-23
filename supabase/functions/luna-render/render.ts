@@ -41,7 +41,9 @@ export function wrap(text: string, maxEm: number): string[] {
     const pieces = size > maxEm ? [...word] : [word];
     for (const piece of pieces) {
       const w = pieces.length > 1 ? 0.62 : size;
-      if (width + w > maxEm && line.trim()) {
+      // 句尾標點不放行首，容許超出一字寬
+      const limit = /[，。、；：！？」』）】]/.test(piece) ? maxEm + 1 : maxEm;
+      if (width + w > limit && line.trim()) {
         lines.push(line.trimEnd());
         line = "";
         width = 0;
@@ -81,7 +83,8 @@ export function buildSvg(job: Job, imageHref: string): string {
     const y2 = clamp(Math.max(mark.box[1], mark.box[3]) + gap, h);
     overlay += `<rect x="${x1}" y="${y1}" width="${x2 - x1}" height="${y2 - y1}" rx="${6 * u}" ` +
       `fill="none" stroke="${color}" stroke-width="${5 * u}"/>` +
-      badge(clamp(x1, w - 26 * u) || 26 * u, Math.max(y1, 26 * u), i + 1, color);
+      // 編號放在框的左上角外側，不遮住文字
+      badge(Math.max(x1 - 15 * u, 26 * u), Math.max(y1 - 15 * u, 26 * u), i + 1, color);
     panel += badge(pad + 22 * u, y - 10 * u, i + 1, color);
     for (const line of wrap(`${LABELS[mark.kind]}｜${mark.text}`, (w - textX - pad) / font)) {
       panel += `<text x="${textX}" y="${y}" font-size="${font}" fill="#101828">${escapeXml(line)}</text>`;

@@ -20,3 +20,13 @@ Deno.test("SVG：超出圖片的框會縮回圖內", () => {
   const svg = buildSvg(job([{ box: [1300, -50, 900, 2000], text: "a", kind: "confirm" }]), "data:,");
   assertStringIncludes(svg, `<rect x="894" y="0" width="306" height="1200"`);
 });
+
+Deno.test("折行：句尾標點不會落在行首", () => {
+  assertEquals(wrap("一二三四，五六", 4), ["一二三四，", "五六"]);
+});
+
+Deno.test("SVG：編號在框的左上角外側", () => {
+  const svg = buildSvg(job([{ box: [306, 306, 500, 350], text: "a", kind: "fix" }]), "data:,");
+  assertStringIncludes(svg, `<rect x="300" y="300"`);
+  assertStringIncludes(svg, `<circle cx="285" cy="285"`);
+});
