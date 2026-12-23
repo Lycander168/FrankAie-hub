@@ -3,6 +3,8 @@ import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows
 import { encrypt, getSignature } from "@wecom/crypto";
 import { createHmac } from "node:crypto";
 import { zipSync } from "fflate";
+import * as XLSX from "@e965/xlsx";
+import { dropboxAccount, dropboxConnect } from "./account.ts";
 import { claudeBrain } from "./brain.ts";
 import { parseDropboxUrl } from "./dropbox.ts";
 import { type Deps, handle } from "./handler.ts";
@@ -10,7 +12,7 @@ import { type Block, ImageBudget, shownSize } from "./images.ts";
 import { startsWithLuna } from "./line.ts";
 import { buildPrompt } from "./prompt.ts";
 import type { AnnotateJob, PdfJob } from "./render.ts";
-import { buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
+import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Task } from "./types.ts";
 
 const SECRET = "line-secret";
@@ -51,6 +53,7 @@ function fakeStore(approved = true) {
       return Promise.resolve();
     },
     listAnnotations: () => Promise.resolve(annotations),
+    dropboxFolders: () => Promise.resolve([]),
     purgeExpired: () => Promise.resolve(),
   };
   return { store, messages, tasks };
@@ -401,4 +404,152 @@ Deno.test("PDF：依指定順序放入本群組的標註圖，連結附在回覆
   await assertRejects(() => create.run({ title: "校稿", sections, image_ids: [9] }), Error, "沒有編號 9");
   await assertRejects(() => create.run({ title: "校稿", sections: [], image_ids: [] }), Error, "沒有內容");
   assertEquals(results.length, 1);
+});
+
+/** 仿蝦皮進帳報表：標題上方有小計、下方有總計，數字有的是文字格式 */
+function incomeReport(): Uint8Array {
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["", "3.全部入帳金額", 300]]), "Summary");
+  XLSX.utils.book_append_sheet(
+    book,
+    XLSX.utils.aoa_to_sheet([
+      ["", "小計(NT$)", "", "", 300],
+      ["", "訂單編號", "買家帳號", "付款方式", "錢包入帳金額", "日期", "備註"],
+      ["", "A1", "secret_buyer", "貨到付款", "1,100", 46327, "電話 0912-345-678"],
+      ["", "A2", "secret_two", "信用卡", 250, 46328, "a.b@example.com"],
+      ["", "A3", "secret_two", "貨到付款", -50, 46328, ""],
+      ["", "總計", "", "", 1300],
+    ]),
+    "Income",
+  );
+  book.Sheets.Income.F3.z = "yyyy/m/d";
+  return new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" }));
+}
+
+Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總並排除總計列", async () => {
+  const listed: string[][] = [];
+  const downloads: string[] = [];
+  const [find, read, sum] = buildFileTools({
+    list: (folders) => {
+      listed.push(folders);
+      return Promise.resolve({
+        complete: true,
+        files: [
+          { id: "id:nov", path: "銷售報表/Income.20261101.xlsx", size: 1000, modified: "2026-12-10" },
+          { id: "id:oct", path: "銷售報表/Income.20261001.xlsx", size: 1000, modified: "2026-11-12" },
+        ],
+      });
+    },
+    download: (id) => {
+      downloads.push(id);
+      return Promise.resolve(incomeReport());
+    },
+  }, ["ns:1/銷售報表"]);
+
+  await assertRejects(() => Promise.resolve().then(() => read.run({ file: 1 })), Error, "沒有這個檔案編號");
+  const found = String(await find.run({ keywords: ["income", "202611"] }));
+  assertStringIncludes(found, "找到 1 個檔案\n1. 銷售報表/Income.20261101.xlsx");
+  const text = String(await read.run({ file: 1, sheet: "Income" }));
+  assertStringIncludes(text, "Summary（1 列）");
+  assertStringIncludes(text, "E=錢包入帳金額");
+  assertStringIncludes(text, "F=2026-11-01");
+  for (const secret of ["secret_", "0912", "example.com"]) assert(!text.includes(secret), secret);
+
+  const result = String(await sum.run({ file: 1, sheet: "Income", header_row: 2, columns: ["e"], group_by: "D" }));
+  assertStringIncludes(result, "第 3–5 列合計：3 筆 | 錢包入帳金額=1300");
+  assertStringIncludes(result, "貨到付款：2 筆 | 錢包入帳金額=1050");
+  assertStringIncludes(result, "已排除 1 列總計");
+  await assertRejects(() => sum.run({ file: 1, sheet: "Income", header_row: 2, columns: ["Z"] }) as Promise<string>);
+  assertEquals(listed, [["ns:1/銷售報表"]]);
+  assertEquals(downloads, ["id:nov"]);
+});
+
+Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
+  const book = XLSX.read(incomeReport(), { type: "array" });
+  const xls = new Uint8Array(XLSX.write(book, { type: "array", bookType: "biff8" }));
+  const csv = new TextEncoder().encode("\ufeff品名,數量,金額\n充電器,2,\"1,980\"\n");
+  for (const [path, bytes, want] of [["a.xls", xls, "B=3.全部入帳金額"], ["b.csv", csv, "A=充電器"]] as const) {
+    const [find, read] = buildFileTools({
+      list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", path, size: 9, modified: "2026-12-01" }] }),
+      download: () => Promise.resolve(bytes),
+    }, ["ns:1/a"]);
+    await find.run({ keywords: [] });
+    assertStringIncludes(String(await read.run({ file: 1 })), want);
+  }
+});
+
+const APP = { key: "app-key", secret: "app-secret" };
+
+Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算表", async () => {
+  const calls: { url: string; body: string; auth: string }[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = String(input);
+    calls.push({ url, body: String(init?.body), auth: new Headers(init?.headers).get("authorization")! });
+    if (url.endsWith("/token")) return Promise.resolve(Response.json({ access_token: "short", expires_in: 14400 }));
+    const file = (name: string) => ({
+      ".tag": "file", id: `id:${name}`, name, path_display: `/公司/報表/2026/${name}`, size: 5,
+      server_modified: "2026-12-10T01:00:00Z",
+    });
+    return Promise.resolve(Response.json(
+      url.endsWith("/continue")
+        ? { entries: [file("b.xls"), file("~$b.xls")], cursor: "c", has_more: false }
+        : { entries: [file("a.xlsx"), file("發票.pdf"), { ".tag": "folder", name: "x.xlsx" }], cursor: "c", has_more: true },
+    ));
+  };
+  try {
+    const account = dropboxAccount(() => Promise.resolve("refresh"), APP);
+    const { files, complete } = await account.list(["ns:1/報表"]);
+    assertEquals(files.map((f) => f.path), ["報表/2026/a.xlsx", "報表/2026/b.xls"]);
+    assert(complete);
+    assertEquals(calls.filter((c) => c.url.endsWith("/token")).length, 1);
+    assertEquals(calls[1].auth, "Bearer short");
+    await assertRejects(() => dropboxAccount(() => Promise.resolve(null), APP).list(["ns:1/報表"]), Error, "還沒完成授權");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+Deno.test("Dropbox 授權：沒有有效 state 不能連線，state 只能用一次", async () => {
+  const row: Record<string, unknown> = { id: 1, state: "good", refresh_token: null };
+  // 只模擬用得到的查詢鏈
+  const table = () => {
+    let patch: Record<string, unknown> | undefined;
+    let match = true;
+    const chain = {
+      select: () => chain,
+      update: (p: Record<string, unknown>) => (patch = p, chain),
+      eq: (k: string, v: unknown) => (match &&= row[k] === v, chain),
+      gt: () => chain,
+      maybeSingle: () => {
+        if (match && patch) Object.assign(row, patch);
+        return Promise.resolve({ data: match ? { id: 1 } : null, error: null });
+      },
+      then: (done: (r: unknown) => void) => {
+        if (match && patch) Object.assign(row, patch);
+        done({ error: null });
+      },
+    };
+    return chain;
+  };
+  // deno-lint-ignore no-explicit-any
+  const connect = dropboxConnect({ from: table } as any, APP, "https://x/functions/v1/luna/dropbox");
+  const go = (query: string) => connect(new URL(`https://x/luna/dropbox?${query}`));
+  assertEquals((await go("")).status, 400);
+  assertEquals((await go("state=bad")).status, 400);
+  assertEquals((await go("state=bad&code=c")).status, 400);
+  const target = new URL((await go("state=good")).headers.get("location")!);
+  assertEquals(target.hostname, "www.dropbox.com");
+  assertEquals(target.searchParams.get("scope"), "files.metadata.read files.content.read");
+  assert(!target.href.includes("app-secret"));
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve(Response.json({ refresh_token: "long" }));
+  try {
+    assertEquals((await go("state=good&code=c")).status, 200);
+    assertEquals(row.refresh_token, "long");
+    assertEquals((await go("state=good&code=c")).status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

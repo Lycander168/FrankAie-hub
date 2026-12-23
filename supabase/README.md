@@ -26,7 +26,10 @@ LINE 群組 ──────┐
   - LINE 只接受公開網址的圖片，因此標註圖放在公開 bucket `luna-annotated`，檔名隨機、無法列出，但拿到網址的人都能開啟。約 30 天後清除。
   - 前 4 張隨回覆送出，不計 LINE 訊息額度；超過的部分用 push，會計入額度。
 - 可產生 **PDF**：文字稿（可複製）加上本群組近 30 天的標註圖，每張一頁，最多 40 張。LINE 官方帳號不能傳檔案，所以回覆的是下載連結；拿到連結的人都能開啟，約 30 天後失效。
-- 不讀 PDF、PPT、Excel、影片、語音，也不會主動發提醒。
+- 可讀**公司 Dropbox 的 Excel 與 CSV**（單檔 5 MB 內）並由程式加總，需要管理員先授權，見步驟 8。
+  - 唯讀，而且只看得到該群組在 `luna_groups.dropbox_folders` 開放的資料夾，預設沒有。群組裡每個人都問得到這些內容，開放前請先想清楚。
+  - 標題是買家帳號、姓名、電話、地址等的欄位，以及文字裡的手機號碼與 email，會在送給 Claude 之前遮掉。這是依欄位名稱判斷，命名特殊的欄位可能遮不到，含大量個資的檔案不要放進開放的資料夾。
+- 不讀 PDF、PPT、影片、語音，也不會主動發提醒。
 - 對話保留 30 天，每次回覆後清除過期訊息。LINE 收回的訊息會同步刪除。
 - 每個群組每小時最多回覆 60 次，避免費用失控。
 
@@ -40,6 +43,7 @@ LINE 群組 ──────┐
    | `ANTHROPIC_API_KEY` | Claude Console |
    | `LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN` | LINE Developers Console |
    | `WECOM_BOT_TOKEN`、`WECOM_BOT_AES_KEY` | 企業微信智能機器人的 API 模式設定頁 |
+   | `DROPBOX_APP_KEY`、`DROPBOX_APP_SECRET` | Dropbox App Console（選用，讀公司 Dropbox 才需要） |
 
    只設定其中一個平台也能運作。
 3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf --use-api`。`luna-render` 負責畫標註圖、`luna-pdf` 負責排版 PDF，都只接受 `luna` 內部呼叫。
@@ -51,8 +55,21 @@ LINE 群組 ──────┐
    - 要先完成步驟 2、3，後台儲存時才會通過網址驗證。
 6. **核准群組**：把 LUNA 加入群組並 @ 她一次，再到 `luna_groups` 資料表把該群組的 `approved` 改成 `true`。核准前她不存對話，也不呼叫 AI。
 7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。所有已核准群組都能問到這些內容，不要放機密。
+8. **接公司 Dropbox**（選用）：
+   - 在 Dropbox App Console 建立 app（Scoped access、Full Dropbox），Permissions 只勾 `files.metadata.read` 與 `files.content.read`。
+   - Redirect URI 填 `https://<project-ref>.supabase.co/functions/v1/luna/dropbox`，再把 App key 與 App secret 存進 Secrets。
+   - 產生一次性授權連結，由有權限看那些資料夾的 Dropbox 帳號開啟並按允許：
 
-啟用前請告知群組成員：對話會存入公司資料庫，並在有人 @LUNA 時送給 Claude 處理；請她看的圖片也會送給 Claude。
+     ```sql
+     insert into luna_dropbox (id, state, state_expires_at)
+     values (1, replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), now() + interval '1 day')
+     on conflict (id) do update set state = excluded.state, state_expires_at = excluded.state_expires_at
+     returning 'https://<project-ref>.supabase.co/functions/v1/luna/dropbox?state=' || state;
+     ```
+   - 為群組開放資料夾，格式是 `/資料夾/子資料夾`，共用資料夾用 `ns:<namespace id>/子資料夾`。
+   - 要停用時，在 Dropbox 帳號設定的「已連線的應用程式」移除即可。
+
+啟用前請告知群組成員：對話會存入公司資料庫，並在有人 @LUNA 時送給 Claude 處理；請她看的圖片與報表內容也會送給 Claude。
 
 ## 開發
 

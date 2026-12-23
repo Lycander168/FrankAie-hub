@@ -21,6 +21,8 @@ export interface Deps {
   background: (work: Promise<void>) => void;
   line?: { secret: string; token: string };
   wecom?: { token: string; aesKey: string };
+  /** 管理員授權公司 Dropbox 的網址 */
+  connectDropbox?: (url: URL) => Promise<Response>;
 }
 
 export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
@@ -131,6 +133,9 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
     return deps.wecom
       ? await handleWecom(req, url, deps, deps.wecom)
       : new Response("WeCom not configured", { status: 503 });
+  }
+  if (url.pathname.endsWith("/dropbox") && req.method === "GET" && deps.connectDropbox) {
+    return await deps.connectDropbox(url);
   }
   return new Response("Not found", { status: 404 });
 }

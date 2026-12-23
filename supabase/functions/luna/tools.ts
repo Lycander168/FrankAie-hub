@@ -1,7 +1,9 @@
+import { type DropboxAccount, type DropboxFile, MAX_FILE_BYTES } from "./account.ts";
 import { type DropboxListing, openDropbox } from "./dropbox.ts";
 import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
 import { clock } from "./prompt.ts";
 import type { Mark, Renderer } from "./render.ts";
+import { parseSheets, pickSheet, readRows, type Sheet, sumRows } from "./sheets.ts";
 import { TASK_STATUSES } from "./types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
 
@@ -316,6 +318,103 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
         // LINE 內建瀏覽器開 PDF 不穩定，這個參數會改用手機預設瀏覽器
         results.push(`${title}（PDF）\n${url}?openExternalBrowser=1`);
         return `PDF 已產生，含 ${sections.length} 節文字、${images.length} 張標註圖`;
+      },
+    },
+  ];
+}
+
+const MAX_FOUND = 100;
+
+/** 讀公司 Dropbox 的試算表。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
+export function buildFileTools(dropbox: DropboxAccount, folders: string[]): LunaTool[] {
+  let listing: ReturnType<DropboxAccount["list"]> | undefined;
+  const numbered: DropboxFile[] = [];
+  const books = new Map<number, Promise<Sheet[]>>();
+  const open = (raw: unknown): Promise<Sheet[]> => {
+    const file = numbered[Number(raw) - 1];
+    if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
+    if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
+    const n = Number(raw);
+    if (!books.has(n)) {
+      books.set(n, dropbox.download(file.id).then((bytes) => parseSheets(bytes, file.path)));
+    }
+    return books.get(n)!;
+  };
+  const FILE = { type: "integer", description: "find_dropbox_files 給的檔案編號" };
+  const SHEET = { type: "string", description: "工作表名稱，不填就是第一個" };
+  const COLUMN = { type: "string", description: "欄位代號，例如 J" };
+
+  return [
+    {
+      name: "find_dropbox_files",
+      description: "找公司 Dropbox 裡本群組可讀的 Excel 與 CSV，新到舊。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          keywords: { type: "array", items: { type: "string" }, description: "例如 [\"202611\"]；空陣列列出全部" },
+        },
+        required: ["keywords"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const words = Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [];
+        listing ??= dropbox.list(folders);
+        const { files, complete } = await listing.catch((err) => {
+          listing = undefined;
+          throw err;
+        });
+        const found = files.filter((f) => words.every((w) => f.path.toLowerCase().includes(w)));
+        const lines = found.slice(0, MAX_FOUND).map((f) => {
+          if (!numbered.includes(f)) numbered.push(f);
+          return `${numbered.indexOf(f) + 1}. ${f.path}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`;
+        });
+        return [
+          `找到 ${found.length} 個檔案`,
+          ...lines,
+          ...(found.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個，請加關鍵字`] : []),
+          ...(complete ? [] : ["資料夾太大，沒有全部找完"]),
+        ].join("\n");
+      },
+    },
+    {
+      name: "read_spreadsheet",
+      description: "讀試算表內容，每次最多 100 列，會標出列號與欄位代號。買家個資已自動隱藏。要加總請用 sum_spreadsheet，不用讀完每一列。",
+      inputSchema: {
+        type: "object",
+        properties: { file: FILE, sheet: SHEET, start_row: { type: "integer", description: "從第幾列開始，預設 1" } },
+        required: ["file"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const sheets = await open(input.file);
+        const start = Number.isInteger(input.start_row) ? input.start_row as number : 1;
+        return readRows(sheets, pickSheet(sheets, input.sheet), start);
+      },
+    },
+    {
+      name: "sum_spreadsheet",
+      description: "由程式加總試算表的欄位並計算筆數，可依另一欄分組。所有合計、筆數都用這個算，不要自己心算。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          file: FILE,
+          sheet: SHEET,
+          header_row: { type: "integer", description: "標題列的列號，從下一列開始計算" },
+          columns: { type: "array", items: COLUMN, description: "要加總的欄位代號" },
+          group_by: { ...COLUMN, description: "分組欄位代號，不分組就不填" },
+        },
+        required: ["file", "header_row", "columns"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        if (!Number.isInteger(input.header_row)) throw new Error("header_row 必須是整數");
+        if (!Array.isArray(input.columns) || input.columns.length === 0) throw new Error("columns 必須是非空陣列");
+        const sheets = await open(input.file);
+        return sumRows(pickSheet(sheets, input.sheet), {
+          headerRow: input.header_row as number,
+          columns: input.columns.map((c) => String(c).toUpperCase()),
+          groupBy: input.group_by === undefined ? undefined : String(input.group_by).toUpperCase(),
+        });
       },
     },
   ];

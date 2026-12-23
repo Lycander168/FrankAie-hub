@@ -4,6 +4,7 @@
     "jsr:@std/assert@1": "1.0.19",
     "jsr:@std/internal@^1.0.12": "1.0.14",
     "npm:@anthropic-ai/sdk@1.23.0": "1.23.0",
+    "npm:@e965/xlsx@0.20.3": "0.20.3",
     "npm:@supabase/supabase-js@2.121.0": "2.121.0",
     "npm:@wecom/crypto@1.0.1": "1.0.1",
     "npm:fflate@0.8.4": "0.8.4"
@@ -31,6 +32,10 @@
     },
     "@babel/runtime@7.29.20": {
       "integrity": "sha512-Q7uQeXR2XfuvErVZpkPQR71QDIuQ7jNCDgERD8JWLWyREcNj3MGHnt8DMstJPlCnwx5SwNcDsg7ZB/5GqcW+LQ=="
+    },
+    "@e965/xlsx@0.20.3": {
+      "integrity": "sha512-703RN/3OdsRD5mtse2HBX7Um7xwaP9tlswEG6svOtjqokXoX7rJdQj7DyabD2I+xk22RgaIIU+R6BHgkpZGB/w==",
+      "bin": true
     },
     "@opentelemetry/api@1.10.0": {
       "integrity": "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ=="
@@ -120,6 +125,7 @@
     "dependencies": [
       "jsr:@std/assert@1",
       "npm:@anthropic-ai/sdk@1.23.0",
+      "npm:@e965/xlsx@0.20.3",
       "npm:@supabase/supabase-js@2.121.0",
       "npm:@wecom/crypto@1.0.1",
       "npm:fflate@0.8.4"

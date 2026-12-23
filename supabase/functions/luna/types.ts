@@ -73,6 +73,8 @@ export interface GroupStore {
   saveAnnotation(name: string, url: string): Promise<void>;
   /** 舊到新 */
   listAnnotations(): Promise<Annotation[]>;
+  /** 本群組開放讀取的公司 Dropbox 資料夾，預設沒有 */
+  dropboxFolders(): Promise<string[]>;
   purgeExpired(): Promise<void>;
 }
 

@@ -86,6 +86,10 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         );
         return (rows ?? []).reverse();
       },
+      async dropboxFolders() {
+        const row = check(await sb.from("luna_groups").select("dropbox_folders").match(group).single());
+        return row?.dropbox_folders ?? [];
+      },
       async purgeExpired() {
         const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString();
         check(await sb.from("luna_messages").delete().lt("created_at", cutoff));
