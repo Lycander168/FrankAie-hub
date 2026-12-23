@@ -27,7 +27,7 @@ export function claudeBrain(client: Anthropic): Think {
 
     const message = await client.beta.messages.toolRunner({
       model: MODEL,
-      max_tokens: 8000,
+      max_tokens: 16000,
       max_iterations: 6,
       output_config: { effort: mayViewImages ? "medium" : "low" },
       betas: ["server-side-fallback-2026-07-01"],

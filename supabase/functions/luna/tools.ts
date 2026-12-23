@@ -61,7 +61,12 @@ export function buildImageTools(chat: ImageSource | undefined): LunaTool[] {
   const folders = new Map<string, Promise<DropboxListing>>();
   const open = (raw: unknown) => {
     const url = text(raw, "url");
-    if (!folders.has(url)) folders.set(url, openDropbox(url));
+    if (!folders.has(url)) {
+      folders.set(url, openDropbox(url).catch((err) => {
+        console.warn("Dropbox failed:", String(err));
+        throw err;
+      }));
+    }
     return folders.get(url)!;
   };
   const URL_FIELD = { type: "string", description: "對話中出現的完整 Dropbox 分享連結，包含 rlkey" };
