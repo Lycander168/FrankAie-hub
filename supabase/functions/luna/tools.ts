@@ -1,0 +1,530 @@
+import { type DropboxAccount, type DropboxFile, MAX_FILE_BYTES } from "./account.ts";
+import { type DropboxListing, openDropbox, parseDropboxUrl } from "./dropbox.ts";
+import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
+import { clock } from "./prompt.ts";
+import type { Mark, Renderer } from "./render.ts";
+import { parseSheets, pickSheet, readRows, type Sheet, sumRows } from "./sheets.ts";
+import { TASK_STATUSES } from "./types.ts";
+import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
+
+export interface LunaTool {
+  name: string;
+  description: string;
+  inputSchema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required: string[];
+    additionalProperties: false;
+  };
+  run: (input: Record<string, unknown>) => Promise<string | Block[]>;
+}
+
+const TITLE = { type: "string", description: "具體可執行的任務內容" };
+const ASSIGNEE = { type: "string", description: "負責人姓名" };
+const DUE = { type: "string", description: "截止日 YYYY-MM-DD" };
+
+export function text(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} 必須是非空白文字`);
+  return value.trim().slice(0, 500);
+}
+
+function date(value: unknown): string {
+  const s = text(value, "due_date");
+  const parsed = new Date(`${s}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== s) {
+    throw new Error("due_date 必須是有效的 YYYY-MM-DD 日期");
+  }
+  return s;
+}
+
+function status(value: unknown): TaskStatus {
+  if (!TASK_STATUSES.includes(value as TaskStatus)) {
+    throw new Error(`status 必須是 ${TASK_STATUSES.join(" / ")}`);
+  }
+  return value as TaskStatus;
+}
+
+const MAX_LISTED = 300;
+
+function integers(value: unknown, field: string): number[] {
+  if (!Array.isArray(value) || value.length === 0 || !value.every(Number.isInteger)) {
+    throw new Error(`${field} 必須是整數陣列`);
+  }
+  return [...new Set(value)].slice(0, MAX_IMAGES);
+}
+
+export interface ImageSource {
+  /** 本群組近期圖片訊息的 ID，只有這些可以看 */
+  ids: string[];
+  fetch: (messageId: string) => Promise<Uint8Array>;
+}
+
+export interface Annotations {
+  render: Renderer["annotate"];
+  /** 記下來，之後才能整理成 PDF */
+  save: GroupStore["saveAnnotation"];
+  /** 要附在回覆後面的圖，重做同一張會取代前一版 */
+  results: Map<string, string>;
+}
+
+const MAX_MARKS = 20;
+const MAX_ANNOTATE_PIXELS = 12_000_000; // 繪圖函式的 CPU 與記憶體上限
+const PARALLEL_RENDERS = 3;
+
+function parseMark(value: unknown): Mark {
+  const { box, text: note, kind } = (value ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(box) || box.length !== 4 || !box.every((n) => Number.isFinite(n))) {
+    throw new Error("box 必須是 4 個數字 [左, 上, 右, 下]");
+  }
+  if (kind !== "fix" && kind !== "confirm") throw new Error("kind 必須是 fix 或 confirm");
+  return { box: box as Mark["box"], text: text(note, "text").slice(0, 200), kind };
+}
+
+function annotateTool(budget: ImageBudget, { render, save, results }: Annotations): LunaTool {
+  const annotateOne = async (value: unknown): Promise<string> => {
+    const { image: n, marks } = (value ?? {}) as Record<string, unknown>;
+    try {
+      const viewed = budget.viewed[Number(n) - 1];
+      if (!viewed) throw new Error("這次回覆還沒看過這張圖，請先打開");
+      const { name, bytes, mediaType, size } = viewed;
+      if (!size) throw new Error("只能標註 JPG 與 PNG");
+      if (size.width * size.height > MAX_ANNOTATE_PIXELS) throw new Error("圖片太大，無法標註");
+      if (!Array.isArray(marks) || marks.length === 0) throw new Error("marks 必須是非空陣列");
+      // 模型回傳的是縮圖座標，換算回原圖
+      const scale = size.width / shownSize(size).width;
+      const parsed = marks.slice(0, MAX_MARKS).map(parseMark)
+        .map((m) => ({ ...m, box: m.box.map((v) => Math.round(v * scale)) as Mark["box"] }));
+      const title = name.split("/").at(-1)!;
+      const url = await render({ title, ...size, marks: parsed }, bytes, mediaType);
+      results.set(`標註 ${n}`, url);
+      await save(title, url).catch((err) => console.error("save annotation failed:", err));
+      return `圖${n}：標註完成，會附在你的回覆後面`;
+    } catch (err) {
+      return `圖${n}：標註失敗，${err instanceof Error ? err.message : err}`;
+    }
+  };
+
+  return {
+    name: "annotate_images",
+    description:
+      "把校稿意見畫到圖上，產生標註圖並自動附在你的回覆後面。只能標這次回覆已經打開的圖。一次把所有要標的圖都傳進來，沒問題的圖不用標。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        images: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              image: { type: "integer", description: "打開圖片時顯示的「圖N」編號" },
+              marks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    box: {
+                      type: "array",
+                      items: { type: "integer" },
+                      description: "問題文字的範圍 [左, 上, 右, 下]，以該圖顯示尺寸的像素為單位，貼齊文字",
+                    },
+                    text: { type: "string", description: "寫在圖下方的意見，例如：「80Gbs」→「80Gbps」" },
+                    kind: { type: "string", enum: ["fix", "confirm"], description: "fix 直接改；confirm 先確認再改" },
+                  },
+                  required: ["box", "text", "kind"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["image", "marks"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["images"],
+      additionalProperties: false,
+    },
+    run: async (input) => {
+      if (!Array.isArray(input.images) || input.images.length === 0) throw new Error("images 必須是非空陣列");
+      const jobs = input.images.slice(0, MAX_IMAGES);
+      const lines: string[] = [];
+      for (let i = 0; i < jobs.length; i += PARALLEL_RENDERS) {
+        lines.push(...await Promise.all(jobs.slice(i, i + PARALLEL_RENDERS).map(annotateOne)));
+      }
+      return lines.join("\n");
+    },
+  };
+}
+
+/** 看圖工具。每次回覆建立一組，圖片額度與已下載的 Dropbox 資料夾只在這次回覆內共用。 */
+export function buildImageTools(
+  chat: ImageSource | undefined,
+  annotations?: Annotations,
+  budget = new ImageBudget(),
+): LunaTool[] {
+  // 依序下載，而且只保留最近一個資料夾：兩個同時放會超過函式記憶體
+  let opened: { url: string; listing: DropboxListing } | undefined;
+  const failed = new Map<string, unknown>();
+  let queue: Promise<unknown> = Promise.resolve();
+  const open = (raw: unknown): Promise<DropboxListing> => {
+    const { url } = parseDropboxUrl(text(raw, "url"));
+    const job = queue.then(async () => {
+      if (failed.has(url)) throw failed.get(url);
+      if (opened?.url === url) return opened.listing;
+      opened = undefined;
+      try {
+        const listing = await openDropbox(url);
+        opened = { url, listing };
+        return listing;
+      } catch (err) {
+        console.warn("Dropbox failed:", String(err));
+        failed.set(url, err);
+        throw err;
+      }
+    });
+    queue = job.catch(() => {});
+    return job;
+  };
+  const URL_FIELD = { type: "string", description: "對話中出現的完整 Dropbox 分享連結，包含 rlkey" };
+
+  const tools: LunaTool[] = [
+    {
+      name: "list_dropbox_images",
+      description: "列出 Dropbox 公開分享連結裡的圖片，每張有編號、修改日期與大小。看圖前先用這個選圖。",
+      inputSchema: { type: "object", properties: { url: URL_FIELD }, required: ["url"], additionalProperties: false },
+      run: async (input) => {
+        const { images, otherFiles } = await open(input.url);
+        const lines = images.slice(0, MAX_LISTED).map((f, i) =>
+          `${i + 1}. ${f.name}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`
+        );
+        const hidden = images.length - lines.length;
+        return [
+          `共 ${images.length} 張圖片，另有 ${otherFiles} 個非圖片檔案無法讀取。`,
+          ...lines,
+          ...(hidden > 0 ? [`還有 ${hidden} 張未列出，請對方改貼子資料夾連結。`] : []),
+        ].join("\n");
+      },
+    },
+    {
+      name: "view_dropbox_images",
+      description: `看 Dropbox 連結裡的圖片。每次回覆最多看 ${MAX_IMAGES} 張，請挑真正需要的。`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          url: URL_FIELD,
+          numbers: { type: "array", items: { type: "integer" }, description: "list_dropbox_images 給的編號" },
+        },
+        required: ["url", "numbers"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const numbers = integers(input.numbers, "numbers");
+        const { images } = await open(input.url);
+        return numbers.flatMap((n): Block[] => {
+          const image = images[n - 1];
+          if (!image) return [{ type: "text", text: `沒有編號 ${n} 的圖片` }];
+          if (image.size > MAX_IMAGE_BYTES) {
+            return [{ type: "text", text: `${image.name}：沒有讀取，檔案超過 7 MB` }];
+          }
+          return budget.add(image.name, image.read());
+        });
+      },
+    },
+  ];
+  if (annotations) tools.push(annotateTool(budget, annotations));
+  if (!chat || chat.ids.length === 0) return tools;
+
+  tools.push({
+    name: "view_chat_images",
+    description: `看群組對話裡的圖片，用對話紀錄中的 image_id 指定。每次回覆最多看 ${MAX_IMAGES} 張。`,
+    inputSchema: {
+      type: "object",
+      properties: { image_ids: { type: "array", items: { type: "string" } } },
+      required: ["image_ids"],
+      additionalProperties: false,
+    },
+    run: async (input) => {
+      if (!Array.isArray(input.image_ids) || input.image_ids.length === 0) {
+        throw new Error("image_ids 必須是非空陣列");
+      }
+      const blocks: Block[] = [];
+      for (const id of new Set(input.image_ids)) {
+        if (!chat.ids.includes(id)) {
+          blocks.push({ type: "text", text: `本群組近期對話沒有圖片 ${id}` });
+        } else if (budget.full) {
+          blocks.push({ type: "text", text: `圖片 ${id}：沒有讀取，這次回覆的圖片量已達上限` });
+        } else {
+          try {
+            blocks.push(...budget.add(`圖片 ${id}`, await chat.fetch(id)));
+          } catch (err) {
+            blocks.push({ type: "text", text: `圖片 ${id}：${err instanceof Error ? err.message : err}` });
+          }
+        }
+      }
+      return blocks;
+    },
+  });
+  return tools;
+}
+
+const MAX_PDF_IMAGES = 40;
+
+/** 產生的 PDF 會以「標題＋連結」放進 results，由回覆附上。 */
+export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], results: string[]): LunaTool[] {
+  return [
+    {
+      name: "list_annotated_images",
+      description: "列出本群組近 30 天產生的標註圖與模擬圖，含這次回覆剛做好的，舊到新，每張有編號、檔名與產生時間。",
+      inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+      run: async () => {
+        const rows = await store.listAnnotations();
+        if (rows.length === 0) return "本群組沒有標註圖或模擬圖";
+        return rows.map((r) => `${r.id}. ${r.name}（${clock(new Date(r.created_at))}）`).join("\n");
+      },
+    },
+    {
+      name: "create_pdf",
+      description:
+        `產生一份 PDF：前面是文字稿，後面每頁一張標註圖或模擬圖。連結會自動附在你的回覆前面。最多 ${MAX_PDF_IMAGES} 張圖。`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "文件標題" },
+          sections: {
+            type: "array",
+            description: "文字稿，依序排列",
+            items: {
+              type: "object",
+              properties: {
+                heading: { type: "string", description: "小標題" },
+                lines: { type: "array", items: { type: "string" }, description: "每項一行，純文字，不加項目符號" },
+              },
+              required: ["heading", "lines"],
+              additionalProperties: false,
+            },
+          },
+          image_ids: {
+            type: "array",
+            items: { type: "integer" },
+            description: "list_annotated_images 給的編號，依此順序排頁；不放圖就給空陣列",
+          },
+        },
+        required: ["title", "sections", "image_ids"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const title = text(input.title, "title").slice(0, 100);
+        if (!Array.isArray(input.sections)) throw new Error("sections 必須是陣列");
+        const sections = input.sections.map((s) => {
+          if (!Array.isArray(s?.lines) || !s.lines.every((l: unknown) => typeof l === "string")) {
+            throw new Error("lines 必須是文字陣列");
+          }
+          return { heading: text(s.heading, "heading"), lines: s.lines.filter((l: string) => l.trim()) };
+        });
+        const ids = Array.isArray(input.image_ids) ? [...new Set(input.image_ids)] : [];
+        if (sections.length === 0 && ids.length === 0) throw new Error("PDF 沒有內容");
+        if (ids.length > MAX_PDF_IMAGES) throw new Error(`一份 PDF 最多 ${MAX_PDF_IMAGES} 張圖，請分成多份`);
+        const rows = ids.length > 0 ? await store.listAnnotations() : [];
+        const images = ids.map((id) => {
+          const row = rows.find((r) => r.id === id);
+          if (!row) throw new Error(`本群組沒有編號 ${id} 的圖`);
+          return row.url;
+        });
+        const url = await render({ title, date: clock(new Date()).slice(0, 10), sections, images });
+        // LINE 內建瀏覽器開 PDF 不穩定，這個參數會改用手機預設瀏覽器
+        results.push(`${title}（PDF）\n${url}?openExternalBrowser=1`);
+        return `PDF 已產生，含 ${sections.length} 節文字、${images.length} 張圖`;
+      },
+    },
+  ];
+}
+
+const MAX_FOUND = 100;
+
+/** 讀公司 Dropbox 的試算表與圖片。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
+export function buildFileTools(dropbox: DropboxAccount, folders: string[], budget: ImageBudget): LunaTool[] {
+  let listing: ReturnType<DropboxAccount["list"]> | undefined;
+  const numbered: DropboxFile[] = [];
+  const books = new Map<number, Promise<Sheet[]>>();
+  const open = (raw: unknown): Promise<Sheet[]> => {
+    const file = numbered[Number(raw) - 1];
+    if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
+    if (file.kind !== "sheet") throw new Error("這是圖片，請用 view_company_images");
+    if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
+    const n = Number(raw);
+    if (!books.has(n)) {
+      books.set(n, dropbox.download(file.id).then((bytes) => parseSheets(bytes, file.path)));
+    }
+    return books.get(n)!;
+  };
+  const FILE = { type: "integer", description: "find_dropbox_files 給的檔案編號" };
+  const SHEET = { type: "string", description: "工作表名稱，不填就是第一個" };
+  const COLUMN = { type: "string", description: "欄位代號，例如 J" };
+
+  return [
+    {
+      name: "find_dropbox_files",
+      description: "找公司 Dropbox 裡本群組可讀的檔案，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["sheet", "image"] },
+          keywords: { type: "array", items: { type: "string" }, description: "例如 [\"202611\"]；空陣列列出全部" },
+        },
+        required: ["type", "keywords"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        if (input.type !== "sheet" && input.type !== "image") throw new Error("type 必須是 sheet 或 image");
+        const words = Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [];
+        listing ??= dropbox.list(folders);
+        const { files, complete } = await listing.catch((err) => {
+          listing = undefined;
+          throw err;
+        });
+        const found = files.filter((f) => f.kind === input.type && words.every((w) => f.path.toLowerCase().includes(w)));
+        const lines = found.slice(0, MAX_FOUND).map((f) => {
+          if (!numbered.includes(f)) numbered.push(f);
+          return `${numbered.indexOf(f) + 1}. ${f.path}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`;
+        });
+        return [
+          `找到 ${found.length} 個檔案`,
+          ...lines,
+          ...(found.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個，請加關鍵字`] : []),
+          ...(complete ? [] : ["資料夾太大，沒有全部找完"]),
+        ].join("\n");
+      },
+    },
+    {
+      name: "view_company_images",
+      description:
+        `看公司 Dropbox 裡的圖片，用 find_dropbox_files 給的檔案編號指定。每次回覆最多看 ${MAX_IMAGES} 張，大圖會自動縮小。`,
+      inputSchema: {
+        type: "object",
+        properties: { files: { type: "array", items: { type: "integer" } } },
+        required: ["files"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const blocks: Block[] = [];
+        for (const n of integers(input.files, "files")) {
+          const file = numbered[n - 1];
+          const problem = !file ? "沒有這個檔案編號" : file.kind !== "image" ? "不是圖片" : budget.full ? "這次回覆的圖片量已達上限" : "";
+          if (problem) {
+            blocks.push({ type: "text", text: `檔案 ${n}：${problem}` });
+            continue;
+          }
+          try {
+            blocks.push(...budget.add(file.path, await dropbox.thumbnail(file)));
+          } catch (err) {
+            blocks.push({ type: "text", text: `${file.path}：${err instanceof Error ? err.message : err}` });
+          }
+        }
+        return blocks;
+      },
+    },
+    {
+      name: "read_spreadsheet",
+      description: "讀試算表內容，每次最多 100 列，會標出列號與欄位代號。買家個資已自動隱藏。要加總請用 sum_spreadsheet，不用讀完每一列。",
+      inputSchema: {
+        type: "object",
+        properties: { file: FILE, sheet: SHEET, start_row: { type: "integer", description: "從第幾列開始，預設 1" } },
+        required: ["file"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const sheets = await open(input.file);
+        const start = Number.isInteger(input.start_row) ? input.start_row as number : 1;
+        return readRows(sheets, pickSheet(sheets, input.sheet), start);
+      },
+    },
+    {
+      name: "sum_spreadsheet",
+      description: "由程式加總試算表的欄位並計算筆數，可依另一欄分組。所有合計、筆數都用這個算，不要自己心算。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          file: FILE,
+          sheet: SHEET,
+          header_row: { type: "integer", description: "標題列的列號，從下一列開始計算" },
+          columns: { type: "array", items: COLUMN, description: "要加總的欄位代號" },
+          group_by: { ...COLUMN, description: "分組欄位代號，不分組就不填" },
+        },
+        required: ["file", "header_row", "columns"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        if (!Number.isInteger(input.header_row)) throw new Error("header_row 必須是整數");
+        if (!Array.isArray(input.columns) || input.columns.length === 0) throw new Error("columns 必須是非空陣列");
+        const sheets = await open(input.file);
+        return sumRows(pickSheet(sheets, input.sheet), {
+          headerRow: input.header_row as number,
+          columns: input.columns.map((c) => String(c).toUpperCase()),
+          groupBy: input.group_by === undefined ? undefined : String(input.group_by).toUpperCase(),
+        });
+      },
+    },
+  ];
+}
+
+/** 丟出的錯誤會由 tool runner 轉成 is_error 結果，讓模型自行修正或如實回報。 */
+export function buildTools(store: GroupStore, requester: string): LunaTool[] {
+  return [
+    {
+      name: "create_task",
+      description: "在本群組建立一筆任務。負責人或截止日沒人講清楚就不要填，並在回覆中追問。",
+      inputSchema: {
+        type: "object",
+        properties: { title: TITLE, assignee: ASSIGNEE, due_date: DUE },
+        required: ["title"],
+        additionalProperties: false,
+      },
+      run: async (input) =>
+        JSON.stringify(
+          await store.createTask({
+            title: text(input.title, "title"),
+            assignee: input.assignee === undefined ? null : text(input.assignee, "assignee"),
+            due_date: input.due_date === undefined ? null : date(input.due_date),
+          }, requester),
+        ),
+    },
+    {
+      name: "list_tasks",
+      description: "列出本群組的任務，依截止日排序。預設只列未完成的。",
+      inputSchema: {
+        type: "object",
+        properties: { include_closed: { type: "boolean", description: "是否包含已完成與已取消" } },
+        required: [],
+        additionalProperties: false,
+      },
+      run: async (input) => JSON.stringify(await store.listTasks(input.include_closed === true)),
+    },
+    {
+      name: "update_task",
+      description: "更新本群組某筆任務，只填要改的欄位。不知道編號時先用 list_tasks 查。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "integer", description: "任務編號" },
+          title: TITLE,
+          assignee: ASSIGNEE,
+          due_date: DUE,
+          status: { type: "string", enum: [...TASK_STATUSES] },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        if (!Number.isInteger(input.id)) throw new Error("id 必須是整數");
+        const patch: TaskPatch = {};
+        if (input.title !== undefined) patch.title = text(input.title, "title");
+        if (input.assignee !== undefined) patch.assignee = text(input.assignee, "assignee");
+        if (input.due_date !== undefined) patch.due_date = date(input.due_date);
+        if (input.status !== undefined) patch.status = status(input.status);
+        if (Object.keys(patch).length === 0) throw new Error("沒有要更新的欄位");
+        const task = await store.updateTask(input.id as number, patch);
+        if (!task) throw new Error(`本群組沒有任務 #${input.id}`);
+        return JSON.stringify(task);
+      },
+    },
+  ];
+}
