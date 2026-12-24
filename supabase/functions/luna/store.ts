@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { GroupStore, OpenStore, Platform } from "./types.ts";
 
 const RETENTION_DAYS = 30;
+const AI_IMAGES_PER_DAY = 30; // 每個群組，避免費用失控
 const TASK_COLUMNS = "id, title, assignee, due_date, status";
 
 function check<T>(result: { data: T; error: { message: string } | null }): T {
@@ -86,6 +87,15 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         );
         return (rows ?? []).reverse();
       },
+      async reserveAiImage(prompt) {
+        const since = new Date(Date.now() - 86_400_000).toISOString();
+        const { count, error } = await sb.from("luna_ai_images").select("id", { count: "exact", head: true })
+          .match(group).gt("created_at", since);
+        if (error) throw new Error(`Supabase: ${error.message}`);
+        if ((count ?? 0) >= AI_IMAGES_PER_DAY) return false;
+        check(await sb.from("luna_ai_images").insert({ ...group, prompt }));
+        return true;
+      },
       async dropboxFolders() {
         const row = check(await sb.from("luna_groups").select("dropbox_folders").match(group).single());
         return row?.dropbox_folders ?? [];
@@ -94,6 +104,7 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         const cutoff = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString();
         check(await sb.from("luna_messages").delete().lt("created_at", cutoff));
         check(await sb.from("luna_annotations").delete().lt("created_at", cutoff));
+        check(await sb.from("luna_ai_images").delete().lt("created_at", cutoff));
 
         // 標註圖與 PDF 依日期分資料夾，每次清掉最舊的一個過期資料夾
         const bucket = sb.storage.from("luna-annotated");

@@ -20,11 +20,11 @@ export interface Job {
 const COLORS = { fix: "#D92D20", confirm: "#D97706" };
 const LABELS = { fix: "修改", confirm: "確認" };
 const MAX_OUTPUT_WIDTH = 1200;
-const FONT_FAMILY = "Noto Sans TC";
+export const FONT_FAMILY = "Noto Sans TC";
 const FONT_URL =
   "https://fonts.gstatic.com/s/notosanstc/v40/-nFuOG829Oofr2wohFbTp9ifNAn722rq0MXz70e1_Co.ttf";
 
-function escapeXml(s: string): string {
+export function escapeXml(s: string): string {
   // deno-lint-ignore no-control-regex
   return s.replace(/[\x00-\x1f\ufffe\uffff]/g, " ")
     .replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -119,13 +119,12 @@ function loadAssets(): Promise<Uint8Array> {
   return assets;
 }
 
-/** 回傳 JPEG；同一張可兼作 LINE 預覽圖（上限 1 MB）。 */
-export async function render(job: Job, image: Uint8Array, mediaType: string): Promise<Uint8Array> {
+/** SVG 轉成 JPEG；同一張可兼作 LINE 預覽圖（上限 1 MB）。 */
+export async function rasterize(svg: string, width: number): Promise<Uint8Array> {
   const font = await loadAssets();
-  const href = `data:${mediaType};base64,${Buffer.from(image).toString("base64")}`;
-  const resvg = new Resvg(buildSvg(job, href), {
+  const resvg = new Resvg(svg, {
     font: { fontBuffers: [font], defaultFontFamily: FONT_FAMILY, loadSystemFonts: false } as never,
-    ...(job.width > MAX_OUTPUT_WIDTH ? { fitTo: { mode: "width" as const, value: MAX_OUTPUT_WIDTH } } : {}),
+    ...(width > MAX_OUTPUT_WIDTH ? { fitTo: { mode: "width" as const, value: MAX_OUTPUT_WIDTH } } : {}),
   });
   const out = resvg.render();
   try {
@@ -134,4 +133,12 @@ export async function render(job: Job, image: Uint8Array, mediaType: string): Pr
     out.free();
     resvg.free();
   }
+}
+
+export function dataUri(image: Uint8Array, mediaType: string): string {
+  return `data:${mediaType};base64,${Buffer.from(image).toString("base64")}`;
+}
+
+export function render(job: Job, image: Uint8Array, mediaType: string): Promise<Uint8Array> {
+  return rasterize(buildSvg(job, dataUri(image, mediaType)), job.width);
 }

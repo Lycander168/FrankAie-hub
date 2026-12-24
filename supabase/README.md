@@ -25,8 +25,10 @@ LINE 群組 ──────┐
 - 可產生**標註圖**：在圖上框出問題、下方列出校稿意見，直接傳回群組。框的位置由 AI 判斷，可能有偏差；不會修改原圖。支援 JPG、PNG。
   - LINE 只接受公開網址的圖片，因此標註圖放在公開 bucket `luna-annotated`，檔名隨機、無法列出，但拿到網址的人都能開啟。約 30 天後清除。
   - 前 4 張隨回覆送出，不計 LINE 訊息額度；超過的部分用 push，會計入額度。
-- 可產生 **PDF**：文字稿（可複製）加上本群組近 30 天的標註圖，每張一頁，最多 40 張。LINE 官方帳號不能傳檔案，所以回覆的是下載連結；拿到連結的人都能開啟，約 30 天後失效。
-- 可讀**公司 Dropbox 的 Excel 與 CSV**（單檔 5 MB 內）並由程式加總，需要管理員先授權，見步驟 8。
+- 可做**模擬圖**：把底圖和文案排成詳情圖初稿，一次最多 6 張，直接傳回群組。文字由程式排版，不會有錯字；圖上固定標示「模擬初稿」。底圖來自公司 Dropbox、分享連結、LINE 群組或 AI 生圖。
+- 可用 **AI 生圖**（選用，步驟 9）：依描述與參考圖生成情境或底圖，每次回覆最多 3 張、每個群組 24 小時內最多 30 張。產品外觀可能和實物有出入，圖上會標示「含 AI 生圖」。
+- 可產生 **PDF**：文字稿（可複製）加上本群組近 30 天的標註圖與模擬圖，每張一頁，最多 40 張。LINE 官方帳號不能傳檔案，所以回覆的是下載連結；拿到連結的人都能開啟，約 30 天後失效。
+- 可讀**公司 Dropbox 的 Excel 與 CSV**（單檔 5 MB 內）並由程式加總，也能看裡面的 JPG、PNG、WebP（單檔 20 MB 內，自動縮小）。需要管理員先授權，見步驟 8。
   - 唯讀，而且只看得到該群組在 `luna_groups.dropbox_folders` 開放的資料夾，預設沒有。群組裡每個人都問得到這些內容，開放前請先想清楚。
   - 標題是買家帳號、姓名、電話、地址等的欄位，以及文字裡的手機號碼與 email，會在送給 Claude 之前遮掉。這是依欄位名稱判斷，命名特殊的欄位可能遮不到，含大量個資的檔案不要放進開放的資料夾。
 - 不讀 PDF、PPT、影片、語音，也不會主動發提醒。
@@ -44,9 +46,10 @@ LINE 群組 ──────┐
    | `LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN` | LINE Developers Console |
    | `WECOM_BOT_TOKEN`、`WECOM_BOT_AES_KEY` | 企業微信智能機器人的 API 模式設定頁 |
    | `DROPBOX_APP_KEY`、`DROPBOX_APP_SECRET` | Dropbox App Console（選用，讀公司 Dropbox 才需要） |
+   | `GEMINI_API_KEY` | Google AI Studio（選用，AI 生圖才需要） |
 
    只設定其中一個平台也能運作。
-3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf --use-api`。`luna-render` 負責畫標註圖、`luna-pdf` 負責排版 PDF，都只接受 `luna` 內部呼叫。
+3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf --use-api`。`luna-render` 負責畫標註圖與模擬圖、`luna-pdf` 負責排版 PDF，都只接受 `luna` 內部呼叫。
 4. **接 LINE**：建議另開一個內部專用官方帳號，不要用對客戶的帳號。
    - Webhook URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/line`，並開啟 Use webhook。
    - 開啟 Allow bot to join group chats，關閉自動回應訊息。
@@ -68,8 +71,9 @@ LINE 群組 ──────┐
      ```
    - 為群組開放資料夾，格式是 `/資料夾/子資料夾`，共用資料夾用 `ns:<namespace id>/子資料夾`。
    - 要停用時，在 Dropbox 帳號設定的「已連線的應用程式」移除即可。
+9. **開通 AI 生圖**（選用）：到 Google AI Studio 建立已開啟計費的 API key，存成 Secret `GEMINI_API_KEY`，下一則訊息就會生效。免費額度不能用這個模型。建議在 Google Cloud 設定預算提醒。
 
-啟用前請告知群組成員：對話會存入公司資料庫，並在有人 @LUNA 時送給 Claude 處理；請她看的圖片與報表內容也會送給 Claude。
+啟用前請告知群組成員：對話會存入公司資料庫，並在有人 @LUNA 時送給 Claude 處理；請她看的圖片與報表內容也會送給 Claude。使用 AI 生圖時，描述與參考圖會送給 Google。
 
 ## 開發
 

@@ -3,12 +3,15 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 const API = "https://api.dropboxapi.com";
 const CONTENT_API = "https://content.dropboxapi.com";
 const SCOPES = "files.metadata.read files.content.read"; // 唯讀
-const READABLE = /\.(xlsx|xls|csv)$/i;
+const SHEET = /\.(xlsx|xls|csv)$/i;
+const IMAGE = /\.(jpe?g|png|webp)$/i;
+const MAX_THUMBNAIL_SOURCE = 20_000_000; // Dropbox 不替更大的圖產生縮圖
 export const MAX_FILE_BYTES = 5_000_000;
 const MAX_PAGES = 10; // 每頁最多 2000 個項目
 
 export interface DropboxFile {
   id: string;
+  kind: "sheet" | "image";
   /** 從開放的資料夾起算的路徑 */
   path: string;
   size: number;
@@ -19,6 +22,8 @@ export interface DropboxAccount {
   /** 列出這些資料夾底下可讀的檔案，新到舊；complete 為 false 代表資料夾太大沒列完 */
   list(folders: string[]): Promise<{ files: DropboxFile[]; complete: boolean }>;
   download(id: string): Promise<Uint8Array>;
+  /** 由 Dropbox 縮好的圖，原檔再大也不會耗盡函式記憶體 */
+  thumbnail(file: DropboxFile): Promise<Uint8Array>;
 }
 
 export interface AppKey {
@@ -67,11 +72,13 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
       }
       const { entries, cursor, has_more } = await res.json();
       for (const e of entries) {
-        if (e[".tag"] !== "file" || !READABLE.test(e.name) || e.name.startsWith("~$")) continue;
+        const kind = SHEET.test(e.name) ? "sheet" : IMAGE.test(e.name) ? "image" : undefined;
+        if (e[".tag"] !== "file" || !kind || e.name.startsWith("~$")) continue;
         const full: string = e.path_display ?? e.name;
         const at = full.toLowerCase().indexOf(`/${base.toLowerCase()}/`);
         files.push({
           id: e.id,
+          kind,
           path: at < 0 ? full : full.slice(at + 1),
           size: e.size,
           modified: String(e.server_modified).slice(0, 10),
@@ -101,6 +108,27 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
       if (!res.ok || Number(res.headers.get("content-length")) > MAX_FILE_BYTES) {
         await res.body?.cancel();
         throw new Error(res.ok ? "檔案超過 5 MB" : `Dropbox 下載失敗（HTTP ${res.status}）`);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    },
+    async thumbnail({ id, path, size }) {
+      if (size > MAX_THUMBNAIL_SOURCE) throw new Error("檔案超過 20 MB，無法讀取");
+      // 去背圖保留透明，才能疊在模擬圖的底色上；PNG 較大，所以尺寸小一級
+      const cutout = /去背[^/]*\.png$/i.test(path);
+      const arg = {
+        resource: { ".tag": "path", path: id },
+        ...(cutout
+          ? { format: "png", size: "w1024h768", preserve_transparency: true }
+          : { format: "jpeg", size: "w2048h1536" }),
+      };
+      const res = await fetch(`${CONTENT_API}/2/files/get_thumbnail_v2`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await accessToken()}`, "Dropbox-API-Arg": JSON.stringify(arg) },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) {
+        console.error("Dropbox thumbnail failed:", res.status, (await res.text()).slice(0, 300));
+        throw new Error(`Dropbox 圖片讀取失敗（HTTP ${res.status}）`);
       }
       return new Uint8Array(await res.arrayBuffer());
     },

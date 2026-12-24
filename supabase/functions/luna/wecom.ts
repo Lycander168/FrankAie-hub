@@ -48,7 +48,7 @@ export function parseWecom(msg: WecomMessage): Inbound | null {
     addressed: true, // 企業微信只在被 @ 時才會回呼
     senderName: () => Promise.resolve(userId),
     reply: async ({ text, images = [] }) => {
-      const links = images.map((url, i) => `\n[標註圖 ${i + 1}](${url})`).join("");
+      const links = images.map((url, i) => `\n[圖 ${i + 1}](${url})`).join("");
       const res = await fetch(responseUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

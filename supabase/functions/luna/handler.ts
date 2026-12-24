@@ -62,7 +62,7 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
     return;
   }
   await inbound.reply(reply);
-  const attached = reply.images?.length ? `（已附上 ${reply.images.length} 張標註圖）\n` : "";
+  const attached = reply.images?.length ? `（已附上 ${reply.images.length} 張圖）\n` : "";
   await store.saveMessage(
     `luna:${inbound.messageId}`,
     "LUNA",

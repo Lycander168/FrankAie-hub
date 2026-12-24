@@ -75,6 +75,8 @@ export interface ViewedImage {
   mediaType: MediaType;
   /** GIF 與 WebP 不解析尺寸，因此不能標註 */
   size?: Size;
+  /** 由 AI 生成，不是實際的產品圖 */
+  ai?: boolean;
 }
 
 /** 控管一次回覆能看的圖片量。不能看的圖會說明原因，讓 LUNA 如實回報。 */
@@ -88,7 +90,7 @@ export class ImageBudget {
     return this.viewed.length >= MAX_IMAGES;
   }
 
-  add(name: string, bytes: Uint8Array): Block[] {
+  add(name: string, bytes: Uint8Array, ai = false): Block[] {
     const skip = (why: string): Block[] => [{ type: "text", text: `${name}：沒有讀取，${why}` }];
     const type = mediaType(bytes);
     if (!type) return skip("不是支援的圖片格式（JPG、PNG、GIF、WebP）");
@@ -98,7 +100,7 @@ export class ImageBudget {
       return skip(`尺寸 ${size.width}x${size.height} 超過 ${MAX_EDGE} px，請改看分張圖`);
     }
     if (this.full || this.#bytes + bytes.length > MAX_TOTAL_BYTES) return skip("這次回覆的圖片量已達上限");
-    this.viewed.push({ name, bytes, mediaType: type, size });
+    this.viewed.push({ name, bytes, mediaType: type, size, ai });
     this.#bytes += bytes.length;
     const shown = size && shownSize(size);
     const label = [

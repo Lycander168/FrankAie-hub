@@ -9,9 +9,11 @@ import { claudeBrain } from "./brain.ts";
 import { parseDropboxUrl } from "./dropbox.ts";
 import { type Deps, handle } from "./handler.ts";
 import { type Block, ImageBudget, shownSize } from "./images.ts";
+import { geminiPainter } from "./gemini.ts";
 import { startsWithLuna } from "./line.ts";
+import { buildMockupTools } from "./mockup.ts";
 import { buildPrompt } from "./prompt.ts";
-import type { AnnotateJob, PdfJob } from "./render.ts";
+import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Task } from "./types.ts";
 
@@ -53,6 +55,7 @@ function fakeStore(approved = true) {
       return Promise.resolve();
     },
     listAnnotations: () => Promise.resolve(annotations),
+    reserveAiImage: () => Promise.resolve(true),
     dropboxFolders: () => Promise.resolve([]),
     purgeExpired: () => Promise.resolve(),
   };
@@ -345,7 +348,7 @@ Deno.test("LINE：標註圖第 6 則起分批送出", async () => {
     JSON.parse(c.body).messages.length,
   ]);
   assertEquals(sent, [["reply", 5], ["push", 2]]);
-  assertStringIncludes(messages.at(-1)!.content, "已附上 6 張標註圖");
+  assertStringIncludes(messages.at(-1)!.content, "已附上 6 張圖");
 });
 
 Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張失敗不影響其他張", async () => {
@@ -355,7 +358,7 @@ Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張
 
   const jobs: AnnotateJob[] = [];
   const { store } = fakeStore();
-  const results = new Map<number, string>();
+  const results = new Map<string, string>();
   const tools = buildImageTools({
     ids: ["1", "2"],
     fetch: (id) => Promise.resolve(id === "1" ? jpeg(3000, 3000) : jpeg(1200, 1200)),
@@ -377,7 +380,7 @@ Deno.test("標註：縮圖座標換算回原圖，只能標看過的圖，單張
     images: [{ image: 1, marks }, { image: 2, marks }, { image: 1, marks: [{ box: [1], text: "a", kind: "fix" }] }],
   });
   assertEquals(jobs[0].marks[0].box, [0, 0, 3000, 1500]);
-  assertEquals([...results], [[1, "https://x/a.jpg"]]);
+  assertEquals([...results], [["標註 1", "https://x/a.jpg"]]);
   assertEquals((await store.listAnnotations()).map((a) => [a.name, a.url]), [["圖片 1", "https://x/a.jpg"]]);
   assertStringIncludes(out as string, "圖2：標註失敗，壞了");
   assertStringIncludes(out as string, "box 必須是");
@@ -429,14 +432,17 @@ function incomeReport(): Uint8Array {
 Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總並排除總計列", async () => {
   const listed: string[][] = [];
   const downloads: string[] = [];
-  const [find, read, sum] = buildFileTools({
+  const budget = new ImageBudget();
+  const [find, view, read, sum] = buildFileTools({
+    thumbnail: (file) => Promise.resolve(file.size > 5 ? jpeg(1536, 1536) : new Uint8Array(9)),
     list: (folders) => {
       listed.push(folders);
       return Promise.resolve({
         complete: true,
         files: [
-          { id: "id:nov", path: "銷售報表/Income.20261101.xlsx", size: 1000, modified: "2026-12-10" },
-          { id: "id:oct", path: "銷售報表/Income.20261001.xlsx", size: 1000, modified: "2026-11-12" },
+          { id: "id:nov", kind: "sheet", path: "銷售報表/Income.20261101.xlsx", size: 1000, modified: "2026-12-10" },
+          { id: "id:oct", kind: "sheet", path: "銷售報表/Income.20261001.xlsx", size: 1000, modified: "2026-11-12" },
+          { id: "id:img", kind: "image", path: "銷售報表/202611_S1_無字底圖.png", size: 1000, modified: "2026-11-01" },
         ],
       });
     },
@@ -444,10 +450,10 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
       downloads.push(id);
       return Promise.resolve(incomeReport());
     },
-  }, ["ns:1/銷售報表"]);
+  }, ["ns:1/銷售報表"], budget);
 
   await assertRejects(() => Promise.resolve().then(() => read.run({ file: 1 })), Error, "沒有這個檔案編號");
-  const found = String(await find.run({ keywords: ["income", "202611"] }));
+  const found = String(await find.run({ type: "sheet", keywords: ["income", "202611"] }));
   assertStringIncludes(found, "找到 1 個檔案\n1. 銷售報表/Income.20261101.xlsx");
   const text = String(await read.run({ file: 1, sheet: "Income" }));
   assertStringIncludes(text, "Summary（1 列）");
@@ -462,6 +468,16 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
   await assertRejects(() => sum.run({ file: 1, sheet: "Income", header_row: 2, columns: ["Z"] }) as Promise<string>);
   assertEquals(listed, [["ns:1/銷售報表"]]);
   assertEquals(downloads, ["id:nov"]);
+
+  assertStringIncludes(String(await find.run({ type: "image", keywords: ["202611"] })), "找到 1 個檔案\n2. 銷售報表/202611_S1");
+  await assertRejects(() => read.run({ file: 2 }) as Promise<string>, Error, "這是圖片");
+  const blocks = await view.run({ files: [1, 2, 9] }) as Block[];
+  assertEquals(blocks.map((b) => b.type === "text" ? b.text : b.type), [
+    "檔案 1：不是圖片",
+    "圖1：銷售報表/202611_S1_無字底圖.png（1536x1536）",
+    "image",
+    "檔案 9：沒有這個檔案編號",
+  ]);
 });
 
 Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
@@ -469,18 +485,19 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
   const xls = new Uint8Array(XLSX.write(book, { type: "array", bookType: "biff8" }));
   const csv = new TextEncoder().encode("\ufeff品名,數量,金額\n充電器,2,\"1,980\"\n");
   for (const [path, bytes, want] of [["a.xls", xls, "B=3.全部入帳金額"], ["b.csv", csv, "A=充電器"]] as const) {
-    const [find, read] = buildFileTools({
-      list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", path, size: 9, modified: "2026-12-01" }] }),
+    const [find, , read] = buildFileTools({
+      thumbnail: () => Promise.reject(new Error("unused")),
+      list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path, size: 9, modified: "2026-12-01" }] }),
       download: () => Promise.resolve(bytes),
-    }, ["ns:1/a"]);
-    await find.run({ keywords: [] });
+    }, ["ns:1/a"], new ImageBudget());
+    await find.run({ type: "sheet", keywords: [] });
     assertStringIncludes(String(await read.run({ file: 1 })), want);
   }
 });
 
 const APP = { key: "app-key", secret: "app-secret" };
 
-Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算表", async () => {
+Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算表與圖片", async () => {
   const calls: { url: string; body: string; auth: string }[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -493,14 +510,18 @@ Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算�
     });
     return Promise.resolve(Response.json(
       url.endsWith("/continue")
-        ? { entries: [file("b.xls"), file("~$b.xls")], cursor: "c", has_more: false }
+        ? { entries: [file("b.xls"), file("~$b.xls"), file("去背_c.png")], cursor: "c", has_more: false }
         : { entries: [file("a.xlsx"), file("發票.pdf"), { ".tag": "folder", name: "x.xlsx" }], cursor: "c", has_more: true },
     ));
   };
   try {
     const account = dropboxAccount(() => Promise.resolve("refresh"), APP);
     const { files, complete } = await account.list(["ns:1/報表"]);
-    assertEquals(files.map((f) => f.path), ["報表/2026/a.xlsx", "報表/2026/b.xls"]);
+    assertEquals(files.map((f) => f.path), ["報表/2026/a.xlsx", "報表/2026/b.xls", "報表/2026/去背_c.png"]);
+    assertEquals(files.map((f) => f.kind), ["sheet", "sheet", "image"]);
+    await account.thumbnail({ ...files[2], id: "id:c" });
+    assert(calls.at(-1)!.url.endsWith("/files/get_thumbnail_v2"));
+    await assertRejects(() => account.thumbnail({ ...files[2], size: 21_000_000 }), Error, "20 MB");
     assert(complete);
     assertEquals(calls.filter((c) => c.url.endsWith("/token")).length, 1);
     assertEquals(calls[1].auth, "Bearer short");
@@ -574,4 +595,87 @@ Deno.test("Dropbox 資料夾過大時說明原因，不重複下載，也不影�
   }
   assertStringIncludes(result[1] as string, "主圖.jpg");
   assertEquals(urls.length, 2);
+});
+
+Deno.test("模擬圖：座標換算回原圖、單張失敗不影響其他張、重做取代前一版", async () => {
+  const { store } = fakeStore();
+  const budget = new ImageBudget();
+  budget.add("S1.jpg", jpeg(3000, 3000));
+  const jobs: [MockupJob, Picture[]][] = [];
+  const results = new Map<string, string>();
+  const tools = buildMockupTools(store, (job, pictures) => {
+    jobs.push([job, pictures]);
+    return job.headline === "太長" ? Promise.reject(new Error("文字太多")) : Promise.resolve(`https://x/${jobs.length}.jpg`);
+  }, budget, results);
+  assertEquals(tools.map((t) => t.name), ["create_mockups"]);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve(new Response(new Uint8Array(jpeg(1000, 1000))));
+  try {
+    const half = shownSize({ width: 3000, height: 3000 }).width / 2;
+    const run = (mockups: unknown[]) => tools[0].run({ mockups }) as Promise<Block[]>;
+    const out = await run([
+      { name: "01", image: 1, headline: "主標", callouts: [{ at: [half, half], text: "手機" }] },
+      { name: "02", image: 1, headline: "太長" },
+      { name: "03", image: 9, headline: "主標" },
+      { name: "04" },
+    ]);
+    assertEquals(jobs[0][0].callouts[0].at, [1500, 1500]);
+    assertEquals([jobs[0][0].mark, jobs[0][0].textArea, jobs[0][1].length], ["模擬初稿", "top", 1]);
+    const said = out.map((b) => b.type === "text" ? b.text : b.type).join("\n");
+    assertStringIncludes(said, "圖2：01（成品）（1000x1000）\nimage");
+    assertStringIncludes(said, "02：沒有完成，文字太多");
+    assertStringIncludes(said, "03：沒有完成，這次回覆還沒看過圖9");
+    assertStringIncludes(said, "04：沒有完成，沒有內容");
+    await run([{ name: "01", headline: "新版" }]);
+    assertEquals([...results], [["模擬 01", "https://x/3.jpg"]]);
+    assertEquals((await store.listAnnotations()).map((a) => a.name), ["模擬圖_01", "模擬圖_01"]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+Deno.test("AI 生圖：附上參考圖、成品標明 AI、受次數限制", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  let answer: Response = new Response("{}");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Promise.resolve(answer);
+  };
+  const picture = () =>
+    Response.json({
+      status: "completed",
+      steps: [{ type: "thought" }, {
+        type: "model_output",
+        content: [{ type: "image", mime_type: "image/jpeg", data: btoa(String.fromCharCode(...jpeg(1024, 1024))) }],
+      }],
+    });
+  try {
+    const { store } = fakeStore();
+    let allowed = true;
+    store.reserveAiImage = () => Promise.resolve(allowed);
+    const budget = new ImageBudget();
+    budget.add("產品.jpg", jpeg(100, 100));
+    const paint = buildMockupTools(store, () => Promise.resolve(""), budget, new Map(), geminiPainter("k"))[1];
+    const run = async () => {
+      const out = await paint.run({ images: [{ name: "床頭", prompt: "bedside", references: [1] }] }) as Block[];
+      return out[0].type === "text" ? out[0].text : "";
+    };
+    answer = picture();
+    assertEquals(await run(), "圖2：AI 生圖_床頭（1024x1024）");
+    assertEquals(budget.viewed[1].ai, true);
+    assertEquals(bodies[0].store, false);
+    assertEquals((bodies[0].input as { type: string }[]).map((i) => i.type), ["text", "image"]);
+
+    answer = Response.json({ status: "completed", steps: [] });
+    assertStringIncludes(await run(), "沒有產生圖片");
+    allowed = false;
+    assertStringIncludes(await run(), "次數已用完");
+    allowed = true;
+    assertStringIncludes(await run(), "一次回覆最多生成 3 張");
+    assertEquals(bodies.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

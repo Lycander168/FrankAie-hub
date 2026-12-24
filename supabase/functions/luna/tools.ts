@@ -23,7 +23,7 @@ const TITLE = { type: "string", description: "具體可執行的任務內容" };
 const ASSIGNEE = { type: "string", description: "負責人姓名" };
 const DUE = { type: "string", description: "截止日 YYYY-MM-DD" };
 
-function text(value: unknown, field: string): string {
+export function text(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${field} 必須是非空白文字`);
   return value.trim().slice(0, 500);
 }
@@ -63,8 +63,8 @@ export interface Annotations {
   render: Renderer["annotate"];
   /** 記下來，之後才能整理成 PDF */
   save: GroupStore["saveAnnotation"];
-  /** 圖片編號 → 標註圖網址，回覆時一併送出 */
-  results: Map<number, string>;
+  /** 要附在回覆後面的圖，重做同一張會取代前一版 */
+  results: Map<string, string>;
 }
 
 const MAX_MARKS = 20;
@@ -96,7 +96,7 @@ function annotateTool(budget: ImageBudget, { render, save, results }: Annotation
         .map((m) => ({ ...m, box: m.box.map((v) => Math.round(v * scale)) as Mark["box"] }));
       const title = name.split("/").at(-1)!;
       const url = await render({ title, ...size, marks: parsed }, bytes, mediaType);
-      results.set(Number(n), url);
+      results.set(`標註 ${n}`, url);
       await save(title, url).catch((err) => console.error("save annotation failed:", err));
       return `圖${n}：標註完成，會附在你的回覆後面`;
     } catch (err) {
@@ -156,8 +156,11 @@ function annotateTool(budget: ImageBudget, { render, save, results }: Annotation
 }
 
 /** 看圖工具。每次回覆建立一組，圖片額度與已下載的 Dropbox 資料夾只在這次回覆內共用。 */
-export function buildImageTools(chat: ImageSource | undefined, annotations?: Annotations): LunaTool[] {
-  const budget = new ImageBudget();
+export function buildImageTools(
+  chat: ImageSource | undefined,
+  annotations?: Annotations,
+  budget = new ImageBudget(),
+): LunaTool[] {
   // 依序下載，而且只保留最近一個資料夾：兩個同時放會超過函式記憶體
   let opened: { url: string; listing: DropboxListing } | undefined;
   const failed = new Map<string, unknown>();
@@ -270,18 +273,18 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
   return [
     {
       name: "list_annotated_images",
-      description: "列出本群組近 30 天產生的標註圖，含這次回覆剛做好的，舊到新，每張有編號、檔名與產生時間。",
+      description: "列出本群組近 30 天產生的標註圖與模擬圖，含這次回覆剛做好的，舊到新，每張有編號、檔名與產生時間。",
       inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
       run: async () => {
         const rows = await store.listAnnotations();
-        if (rows.length === 0) return "本群組沒有標註圖";
+        if (rows.length === 0) return "本群組沒有標註圖或模擬圖";
         return rows.map((r) => `${r.id}. ${r.name}（${clock(new Date(r.created_at))}）`).join("\n");
       },
     },
     {
       name: "create_pdf",
       description:
-        `產生一份 PDF：前面是文字稿，後面每頁一張標註圖。連結會自動附在你的回覆前面。最多 ${MAX_PDF_IMAGES} 張圖。`,
+        `產生一份 PDF：前面是文字稿，後面每頁一張標註圖或模擬圖。連結會自動附在你的回覆前面。最多 ${MAX_PDF_IMAGES} 張圖。`,
       inputSchema: {
         type: "object",
         properties: {
@@ -323,13 +326,13 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
         const rows = ids.length > 0 ? await store.listAnnotations() : [];
         const images = ids.map((id) => {
           const row = rows.find((r) => r.id === id);
-          if (!row) throw new Error(`本群組沒有編號 ${id} 的標註圖`);
+          if (!row) throw new Error(`本群組沒有編號 ${id} 的圖`);
           return row.url;
         });
         const url = await render({ title, date: clock(new Date()).slice(0, 10), sections, images });
         // LINE 內建瀏覽器開 PDF 不穩定，這個參數會改用手機預設瀏覽器
         results.push(`${title}（PDF）\n${url}?openExternalBrowser=1`);
-        return `PDF 已產生，含 ${sections.length} 節文字、${images.length} 張標註圖`;
+        return `PDF 已產生，含 ${sections.length} 節文字、${images.length} 張圖`;
       },
     },
   ];
@@ -337,14 +340,15 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
 
 const MAX_FOUND = 100;
 
-/** 讀公司 Dropbox 的試算表。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
-export function buildFileTools(dropbox: DropboxAccount, folders: string[]): LunaTool[] {
+/** 讀公司 Dropbox 的試算表與圖片。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
+export function buildFileTools(dropbox: DropboxAccount, folders: string[], budget: ImageBudget): LunaTool[] {
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
   const numbered: DropboxFile[] = [];
   const books = new Map<number, Promise<Sheet[]>>();
   const open = (raw: unknown): Promise<Sheet[]> => {
     const file = numbered[Number(raw) - 1];
     if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
+    if (file.kind !== "sheet") throw new Error("這是圖片，請用 view_company_images");
     if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
     const n = Number(raw);
     if (!books.has(n)) {
@@ -359,23 +363,25 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[]): Luna
   return [
     {
       name: "find_dropbox_files",
-      description: "找公司 Dropbox 裡本群組可讀的 Excel 與 CSV，新到舊。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
+      description: "找公司 Dropbox 裡本群組可讀的檔案，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
       inputSchema: {
         type: "object",
         properties: {
+          type: { type: "string", enum: ["sheet", "image"] },
           keywords: { type: "array", items: { type: "string" }, description: "例如 [\"202611\"]；空陣列列出全部" },
         },
-        required: ["keywords"],
+        required: ["type", "keywords"],
         additionalProperties: false,
       },
       run: async (input) => {
+        if (input.type !== "sheet" && input.type !== "image") throw new Error("type 必須是 sheet 或 image");
         const words = Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [];
         listing ??= dropbox.list(folders);
         const { files, complete } = await listing.catch((err) => {
           listing = undefined;
           throw err;
         });
-        const found = files.filter((f) => words.every((w) => f.path.toLowerCase().includes(w)));
+        const found = files.filter((f) => f.kind === input.type && words.every((w) => f.path.toLowerCase().includes(w)));
         const lines = found.slice(0, MAX_FOUND).map((f) => {
           if (!numbered.includes(f)) numbered.push(f);
           return `${numbered.indexOf(f) + 1}. ${f.path}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`;
@@ -386,6 +392,34 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[]): Luna
           ...(found.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個，請加關鍵字`] : []),
           ...(complete ? [] : ["資料夾太大，沒有全部找完"]),
         ].join("\n");
+      },
+    },
+    {
+      name: "view_company_images",
+      description:
+        `看公司 Dropbox 裡的圖片，用 find_dropbox_files 給的檔案編號指定。每次回覆最多看 ${MAX_IMAGES} 張，大圖會自動縮小。`,
+      inputSchema: {
+        type: "object",
+        properties: { files: { type: "array", items: { type: "integer" } } },
+        required: ["files"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const blocks: Block[] = [];
+        for (const n of integers(input.files, "files")) {
+          const file = numbered[n - 1];
+          const problem = !file ? "沒有這個檔案編號" : file.kind !== "image" ? "不是圖片" : budget.full ? "這次回覆的圖片量已達上限" : "";
+          if (problem) {
+            blocks.push({ type: "text", text: `檔案 ${n}：${problem}` });
+            continue;
+          }
+          try {
+            blocks.push(...budget.add(file.path, await dropbox.thumbnail(file)));
+          } catch (err) {
+            blocks.push({ type: "text", text: `${file.path}：${err instanceof Error ? err.message : err}` });
+          }
+        }
+        return blocks;
       },
     },
     {

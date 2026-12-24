@@ -49,7 +49,7 @@ export interface Task {
 
 export type TaskPatch = Partial<Omit<Task, "id">>;
 
-/** 產生過的標註圖 */
+/** 產生過的標註圖與模擬圖 */
 export interface Annotation {
   id: number;
   name: string;
@@ -73,6 +73,8 @@ export interface GroupStore {
   saveAnnotation(name: string, url: string): Promise<void>;
   /** 舊到新 */
   listAnnotations(): Promise<Annotation[]>;
+  /** 記一次 AI 生圖；本群組 24 小時內已達上限時回傳 false */
+  reserveAiImage(prompt: string): Promise<boolean>;
   /** 本群組開放讀取的公司 Dropbox 資料夾，預設沒有 */
   dropboxFolders(): Promise<string[]>;
   purgeExpired(): Promise<void>;
