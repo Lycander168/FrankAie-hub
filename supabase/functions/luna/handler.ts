@@ -1,10 +1,11 @@
-import { type LineEvent, parseLine, verifyLine } from "./line.ts";
+import { lineChatId, type LineEvent, parseLine, verifyLine } from "./line.ts";
 import { decryptWecom, parseWecom, verifyWecom } from "./wecom.ts";
 import type { ChatLine, GroupStore, Inbound, OpenStore, Reply } from "./types.ts";
 
 const HISTORY_LIMIT = 60;
 const MAX_REPLIES_PER_HOUR = 60;
 const MAX_STORED_CHARS = 4000;
+const MAX_LABEL_CHARS = 100;
 
 export type Think = (ctx: {
   store: GroupStore;
@@ -28,7 +29,14 @@ export interface Deps {
 export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
   const store = deps.openStore(inbound.platform, inbound.groupId);
   if (!(await store.isApproved())) {
-    if (inbound.addressed) await inbound.reply({ text: "這個群組還沒啟用 LUNA，請管理員先核准。" });
+    if (inbound.direct) {
+      await inbound.reply({ text: "你的私訊還沒啟用 LUNA，請管理員先核准。" });
+      // 記下顯示名稱，管理員才看得出是誰在等核准
+      const name = await inbound.senderName();
+      if (name) await store.fillLabel(name.slice(0, MAX_LABEL_CHARS));
+    } else if (inbound.addressed) {
+      await inbound.reply({ text: "這個群組還沒啟用 LUNA，請管理員先核准。" });
+    }
     return;
   }
 
@@ -87,9 +95,9 @@ async function handleLine(req: Request, deps: Deps, config: NonNullable<Deps["li
     // 依序處理，確保同一批訊息的順序；單則失敗不影響其他則
     for (const event of events) {
       try {
-        const groupId = event.source?.groupId;
-        if (event.type === "unsend" && event.unsend && groupId) {
-          await deps.openStore("line", groupId).deleteMessage(event.unsend.messageId);
+        const chatId = lineChatId(event.source);
+        if (event.type === "unsend" && event.unsend && chatId) {
+          await deps.openStore("line", chatId).deleteMessage(event.unsend.messageId);
           continue;
         }
         const inbound = parseLine(event, config.token);

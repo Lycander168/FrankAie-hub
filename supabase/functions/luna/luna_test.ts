@@ -25,8 +25,13 @@ function fakeStore(approved = true) {
   const messages: (ChatLine & { id: string })[] = [];
   const tasks: Task[] = [];
   const annotations: Annotation[] = [];
+  const labels: string[] = [];
   const store: GroupStore = {
     isApproved: () => Promise.resolve(approved),
+    fillLabel: (label) => {
+      labels.push(label);
+      return Promise.resolve();
+    },
     saveMessage: (id, sender, content, isLuna) => {
       if (messages.some((m) => m.id === id)) return Promise.resolve(false);
       messages.push({ id, sender, content, isLuna, createdAt: "2026-12-22T02:00:00Z" });
@@ -59,31 +64,35 @@ function fakeStore(approved = true) {
     dropboxFolders: () => Promise.resolve([]),
     purgeExpired: () => Promise.resolve(),
   };
-  return { store, messages, tasks };
+  return { store, messages, tasks, labels };
 }
 
 /** 攔截對外請求並等背景工作跑完 */
 async function send(req: Request, store: GroupStore, think: Deps["think"], replyStatus = 200) {
   const calls: { url: string; body: string }[] = [];
+  const opened: string[] = [];
   const work: Promise<void>[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const url = String(input);
     calls.push({ url, body: String(init?.body ?? "") });
-    if (url.includes("/member/")) return Promise.resolve(Response.json({ displayName: "小明" }));
+    if (url.includes("/member/") || url.includes("/profile/")) return Promise.resolve(Response.json({ displayName: "小明" }));
     const status = url.endsWith("/message/reply") ? replyStatus : 200;
     return Promise.resolve(new Response("{}", { status }));
   };
   try {
     const res = await handle(req, {
-      openStore: () => store,
+      openStore: (_platform, id) => {
+        opened.push(id);
+        return store;
+      },
       think,
       background: (w) => work.push(w),
       line: { secret: SECRET, token: "t" },
       wecom: { token: WECOM_TOKEN, aesKey: AES_KEY },
     });
     await Promise.all(work);
-    return { res, calls };
+    return { res, calls, opened };
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -149,6 +158,49 @@ Deno.test("未核准群組不存訊息、不呼叫 AI", async () => {
   const { calls } = await send(lineRequest([lineText("1", "luna 嗨")]), store, never);
   assertStringIncludes(calls[0].body, "還沒啟用");
   assertEquals(messages.length, 0);
+});
+
+const direct = (id: string, message: Record<string, unknown>) => ({
+  type: "message", replyToken: "r", source: { type: "user", userId: "U" }, message: { id, ...message },
+});
+const photoMessage = { type: "image", contentProvider: { type: "line" } };
+
+Deno.test("私訊未核准：只回尚未啟用並記下名字，不存訊息、不呼叫 AI", async () => {
+  for (const message of [{ type: "text", text: "這個月營收多少" }, photoMessage]) {
+    const { store, messages, labels } = fakeStore(false);
+    const { calls, opened } = await send(lineRequest([direct("1", message)]), store, never);
+    assertEquals(calls.map((c) => c.url.split("/v2/bot")[1]), ["/message/reply", "/profile/U"]);
+    assertStringIncludes(calls[0].body, "還沒啟用");
+    assertEquals([opened, labels, messages.length], [["U"], ["小明"], 0]);
+  }
+});
+
+Deno.test("私訊已核准：不必叫名字就回覆，圖片先記下，失效時 push 給本人", async () => {
+  const { store, messages, labels } = fakeStore();
+  let r = await send(lineRequest([direct("1", photoMessage)]), store, never);
+  assert(!r.calls.some((c) => c.url.includes("/message/")));
+  r = await send(lineRequest([direct("2", { type: "text", text: "幫我校稿" })]), store, ({ inbound, sender, history }) => {
+    const prompt = buildPrompt(inbound, sender, history, new Date());
+    assertStringIncludes(prompt, "一對一私訊");
+    assertStringIncludes(prompt, '"image_id":"1"');
+    return Promise.resolve({ text: "好的" });
+  }, 400);
+  assertEquals(r.opened, ["U"]);
+  assert(r.calls.at(-1)!.url.endsWith("/message/push"));
+  assertEquals(JSON.parse(r.calls.at(-1)!.body).to, "U");
+  assertEquals(messages.map((m) => m.sender), ["小明", "小明", "LUNA"]);
+  assertEquals(labels, []);
+});
+
+Deno.test("私訊：收回訊息會同步刪除；多人聊天室仍不處理", async () => {
+  const { store, messages } = fakeStore();
+  await send(lineRequest([direct("1", photoMessage)]), store, never);
+  assertEquals(messages.length, 1);
+  const source = { type: "user", userId: "U" };
+  const { opened } = await send(lineRequest([{ type: "unsend", source, unsend: { messageId: "1" } }]), store, never);
+  assertEquals([opened, messages.length], [["U"], 0]);
+  const room = { ...direct("2", { type: "text", text: "luna 嗨" }), source: { type: "room", roomId: "R", userId: "U" } };
+  assertEquals((await send(lineRequest([room]), store, never)).opened, []);
 });
 
 Deno.test("AI 失敗時據實回報，不假裝完成", async () => {

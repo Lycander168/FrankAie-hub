@@ -9,13 +9,16 @@ export interface Reply {
 /** 兩個平台的訊息統一成這個格式後，後續流程完全共用。 */
 export interface Inbound {
   platform: Platform;
+  /** 對話 ID；一對一私訊時是對方的使用者 ID */
   groupId: string;
+  /** 一對一私訊 */
+  direct?: boolean;
   messageId: string;
   senderId: string | undefined;
   text: string;
-  /** 是否在叫 LUNA（@ 或以 Luna 開頭） */
+  /** 是否在叫 LUNA（@、以 Luna 開頭，或私訊裡的文字） */
   addressed: boolean;
-  /** 只有 addressed 的訊息會呼叫 */
+  /** 只有 addressed 的訊息，以及未核准的私訊會呼叫 */
   reply: (reply: Reply) => Promise<void>;
   /** 查顯示名稱；查不到時丟錯或回 undefined 皆可 */
   senderName: () => Promise<string | undefined>;
@@ -57,10 +60,12 @@ export interface Annotation {
   created_at: string;
 }
 
-/** 所有方法都綁定單一群組，模型無法指定其他群組。 */
+/** 所有方法都綁定單一群組或私訊，模型無法指定其他對話。 */
 export interface GroupStore {
-  /** 首次見到的群組會登記為未核准 */
+  /** 首次見到的群組或私訊會登記為未核准 */
   isApproved(): Promise<boolean>;
+  /** 還沒有名稱時才填，不覆蓋管理員填的 */
+  fillLabel(label: string): Promise<void>;
   /** 存入訊息；重複的 messageId 回傳 false */
   saveMessage(messageId: string, sender: string, content: string, isLuna: boolean): Promise<boolean>;
   deleteMessage(messageId: string): Promise<void>;

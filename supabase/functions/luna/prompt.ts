@@ -93,6 +93,8 @@ export function buildPrompt(inbound: Inbound, sender: string, history: ChatLine[
   };
   const scope = inbound.platform === "wecom"
     ? "企業微信群組。你只看得到 @ 你的訊息，看不到群裡其他對話；被要求摘要全部對話時要說明這點。"
+    : inbound.direct
+    ? "LINE 一對一私訊，只有你和對方看得到。設定與工具裡說的「群組」、「本群組」在這裡都是指這個私訊；任務也只存在這裡，群組看不到，對方想讓同事追蹤時請對方到群組叫你建立。"
     : "LINE 群組。";
   return `現在時間：${clock(now)}（${weekday}，台北）
 平台：${scope}

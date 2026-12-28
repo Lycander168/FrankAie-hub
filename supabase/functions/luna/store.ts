@@ -22,6 +22,9 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         const row = check(await sb.from("luna_groups").select("approved").match(group).single());
         return row?.approved === true;
       },
+      async fillLabel(label) {
+        check(await sb.from("luna_groups").update({ label }).match(group).is("label", null));
+      },
       async saveMessage(messageId, sender, content, isLuna) {
         const rows = check(
           await sb.from("luna_messages").upsert(

@@ -15,9 +15,10 @@ LINE 群組 ──────┐
 | 觸發方式 | @ 她，或訊息以「Luna」開頭 | @ 她 |
 | 看得到的訊息 | 啟用後的全部文字訊息，可做群組摘要 | 只有 @ 她的訊息，無法摘要全群 |
 | 群組限制 | 每個群組只能有一個官方帳號 | 僅限企業內部群，外部群不支援 |
+| 一對一私訊 | 可以，每個人要個別核准；不必 @ 她 | 不支援 |
 | 個人微信群 | 不適用 | 不支援，微信沒有提供官方機器人介面 |
 
-- 任務以群組為單位隔離，各群組互相看不到。
+- 任務以群組為單位隔離，各群組互相看不到；每個人的私訊也各自獨立。
 - 看得懂圖片並可校稿，來源有兩種，每次回覆最多 20 張：
   - **Dropbox 公開分享連結**（兩個平台都可用）：資料夾上限 80 MB，連結不能設密碼。不需要 Dropbox 帳號授權。
   - **LINE 群組裡的圖片**：引用圖片並叫她，或直接請她看剛才的圖。圖檔不存進資料庫，需要時才向 LINE 下載，太久以前的圖可能已被 LINE 刪除。
@@ -57,7 +58,9 @@ LINE 群組 ──────┐
    - URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/wecom`。
    - 要先完成步驟 2、3，後台儲存時才會通過網址驗證。
 6. **核准群組**：把 LUNA 加入群組並 @ 她一次，再到 `luna_groups` 資料表把該群組的 `approved` 改成 `true`。核准前她不存對話，也不呼叫 AI。
-7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。所有已核准群組都能問到這些內容，不要放機密。
+   - **核准私訊**：對方加 LUNA 好友並傳一則訊息後，`luna_groups` 會多一筆 `U` 開頭的資料，`label` 是對方的 LINE 顯示名稱。顯示名稱可以自己改，核准前請先向本人確認，再把 `approved` 改成 `true`。
+   - 私訊裡傳圖片時她會先記下來，再傳一句文字說明要做什麼，她才會處理。
+7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。所有已核准的群組和私訊都能問到這些內容，不要放機密。
 8. **接公司 Dropbox**（選用）：
    - 在 Dropbox App Console 建立 app（Scoped access、Full Dropbox），Permissions 只勾 `files.metadata.read` 與 `files.content.read`。
    - Redirect URI 填 `https://<project-ref>.supabase.co/functions/v1/luna/dropbox`，再把 App key 與 App secret 存進 Secrets。

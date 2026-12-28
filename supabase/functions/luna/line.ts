@@ -58,28 +58,37 @@ async function fetchImage(token: string, messageId: string): Promise<Uint8Array>
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** 對話的 ID：群組用 groupId，一對一私訊用對方的 userId；多人聊天室等其他來源不支援。 */
+export function lineChatId(source: LineEvent["source"]): string | undefined {
+  if (source?.type === "group") return source.groupId;
+  if (source?.type === "user") return source.userId;
+}
+
 export function parseLine(event: LineEvent, token: string): Inbound | null {
   const { source, message, replyToken } = event;
-  if (event.type !== "message" || source?.type !== "group" || !source.groupId) return null;
+  const chatId = lineChatId(source);
+  if (event.type !== "message" || !chatId) return null;
   const isImage = message?.type === "image" && message.contentProvider?.type === "line";
   const text = isImage ? IMAGE_MARK : message?.type === "text" ? message.text : undefined;
   if (!message || !text) return null;
-  const groupId = source.groupId;
-  const userId = source.userId;
+  const direct = source?.type === "user";
+  const userId = source?.userId;
 
   return {
     platform: "line",
-    groupId,
+    groupId: chatId,
+    direct,
     messageId: message.id,
     senderId: userId,
     text,
     quotedId: message.quotedMessageId,
     fetchImage: (id) => fetchImage(token, id),
-    addressed: startsWithLuna(text) ||
+    // 私訊的文字一律回覆；圖片和群組一樣先記下來，等對方說要做什麼
+    addressed: (direct && !isImage) || startsWithLuna(text) ||
       (message.mention?.mentionees?.some((m) => m.isSelf) ?? false),
     senderName: async () => {
       if (!userId) return undefined;
-      const res = await call(token, `/group/${groupId}/member/${userId}`);
+      const res = await call(token, direct ? `/profile/${userId}` : `/group/${chatId}/member/${userId}`);
       return (await res.json()).displayName;
     },
     reply: async ({ text, images = [] }) => {
@@ -88,7 +97,7 @@ export function parseLine(event: LineEvent, token: string): Inbound | null {
         ...images.map((url) => ({ type: "image", originalContentUrl: url, previewImageUrl: url })),
       ];
       const push = (messages: unknown[]) =>
-        call(token, "/message/push", { method: "POST", body: JSON.stringify({ to: groupId, messages }) });
+        call(token, "/message/push", { method: "POST", body: JSON.stringify({ to: chatId, messages }) });
       const messages = all.slice(0, MAX_BUBBLES);
       try {
         await call(token, "/message/reply", {
