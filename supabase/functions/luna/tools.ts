@@ -1,7 +1,8 @@
 import { type DropboxAccount, type DropboxFile, type DropboxFolder, type Listing, MAX_FILE_BYTES, WHOLE_ACCOUNT } from "./account.ts";
 import { type DropboxListing, openDropbox, parseDropboxUrl } from "./dropbox.ts";
-import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
+import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PDF_PAGES, shownSize } from "./images.ts";
 import { clock } from "./prompt.ts";
+import { MAX_PDF_BYTES, readPdf } from "./pdf.ts";
 import type { Mark, Renderer } from "./render.ts";
 import { parseSheets, pickSheet, readRows, type Sheet, sumRows } from "./sheets.ts";
 import { TASK_STATUSES } from "./types.ts";
@@ -45,6 +46,7 @@ function status(value: unknown): TaskStatus {
 }
 
 const MAX_LISTED = 300;
+const FIRST_PAGE = { type: "integer", description: "從第幾頁開始，預設 1。上次沒讀完時填下一頁" };
 
 function integers(value: unknown, field: string): number[] {
   if (!Array.isArray(value) || value.length === 0 || !value.every(Number.isInteger)) {
@@ -189,18 +191,18 @@ export function buildImageTools(
   const tools: LunaTool[] = [
     {
       name: "list_dropbox_images",
-      description: "列出 Dropbox 公開分享連結裡的圖片，每張有編號、修改日期與大小。看圖前先用這個選圖。",
+      description: "列出 Dropbox 公開分享連結裡的圖片與 PDF，每個有編號、修改日期與大小。打開前先用這個選檔案。",
       inputSchema: { type: "object", properties: { url: URL_FIELD }, required: ["url"], additionalProperties: false },
       run: async (input) => {
-        const { images, otherFiles } = await open(input.url);
-        const lines = images.slice(0, MAX_LISTED).map((f, i) =>
+        const { files, otherFiles } = await open(input.url);
+        const lines = files.slice(0, MAX_LISTED).map((f, i) =>
           `${i + 1}. ${f.name}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`
         );
-        const hidden = images.length - lines.length;
+        const hidden = files.length - lines.length;
         return [
-          `共 ${images.length} 張圖片，另有 ${otherFiles} 個非圖片檔案無法讀取。`,
+          `共 ${files.length} 個圖片與 PDF，另有 ${otherFiles} 個其他檔案無法讀取。`,
           ...lines,
-          ...(hidden > 0 ? [`還有 ${hidden} 張未列出，請對方改貼子資料夾連結。`] : []),
+          ...(hidden > 0 ? [`還有 ${hidden} 個未列出，請對方改貼子資料夾連結。`] : []),
         ].join("\n");
       },
     },
@@ -218,15 +220,37 @@ export function buildImageTools(
       },
       run: async (input) => {
         const numbers = integers(input.numbers, "numbers");
-        const { images } = await open(input.url);
+        const { files } = await open(input.url);
         return numbers.flatMap((n): Block[] => {
-          const image = images[n - 1];
-          if (!image) return [{ type: "text", text: `沒有編號 ${n} 的圖片` }];
+          const image = files[n - 1];
+          if (!image) return [{ type: "text", text: `沒有編號 ${n} 的檔案` }];
+          if (/\.pdf$/i.test(image.name)) return [{ type: "text", text: `${image.name}：這是 PDF，請用 read_dropbox_pdf` }];
           if (image.size > MAX_IMAGE_BYTES) {
             return [{ type: "text", text: `${image.name}：沒有讀取，檔案超過 7 MB` }];
           }
           return budget.add(image.name, image.read());
         });
+      },
+    },
+    {
+      name: "read_dropbox_pdf",
+      description:
+        `看 Dropbox 連結裡的一份 PDF，版面和文字都看得到。單檔上限 ${MAX_PDF_BYTES / 1_000_000} MB，每次回覆合計最多 ${MAX_PDF_PAGES} 頁。`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          url: URL_FIELD,
+          number: { type: "integer", description: "list_dropbox_images 給的編號" },
+          first_page: FIRST_PAGE,
+        },
+        required: ["url", "number"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const file = (await open(input.url)).files[Number(input.number) - 1];
+        if (!file) throw new Error(`沒有編號 ${input.number} 的檔案`);
+        if (file.size > MAX_PDF_BYTES) throw new Error(`檔案超過 ${MAX_PDF_BYTES / 1_000_000} MB，請對方另存較小的 PDF 或截圖`);
+        return readPdf(file.name, file.read(), input.first_page, budget);
       },
     },
   ];
@@ -341,7 +365,9 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
 const MAX_FOUND = 100;
 
 function fileQuery(input: Record<string, unknown>): { kind: DropboxFile["kind"]; words: string[] } {
-  if (input.type !== "sheet" && input.type !== "image") throw new Error("type 必須是 sheet 或 image");
+  if (input.type !== "sheet" && input.type !== "image" && input.type !== "pdf") {
+    throw new Error("type 必須是 sheet、image 或 pdf");
+  }
   return { kind: input.type, words: Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [] };
 }
 
@@ -365,11 +391,11 @@ function wholeAccountFinders(dropbox: DropboxAccount, fileLines: (files: Dropbox
     {
       name: "find_dropbox_files",
       description:
-        "在整個公司 Dropbox 搜尋檔名與資料夾名稱，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。只比對名稱，不含上層資料夾；找不到就減少關鍵字，或用 open_dropbox_folder 逐層找。",
+        "在整個公司 Dropbox 搜尋檔名與資料夾名稱，新到舊。type 選 sheet（Excel、CSV）、image（JPG、PNG、WebP）或 pdf。只比對名稱，不含上層資料夾；找不到就減少關鍵字，或用 open_dropbox_folder 逐層找。",
       inputSchema: {
         type: "object",
         properties: {
-          type: { type: "string", enum: ["sheet", "image"] },
+          type: { type: "string", enum: ["sheet", "image", "pdf"] },
           keywords: { type: "array", items: { type: "string" }, description: "至少一個，例如 [\"銷售報表\"]" },
         },
         required: ["type", "keywords"],
@@ -384,7 +410,7 @@ function wholeAccountFinders(dropbox: DropboxAccount, fileLines: (files: Dropbox
     },
     {
       name: "open_dropbox_folder",
-      description: "看公司 Dropbox 某個資料夾裡的子資料夾、試算表與圖片。folder 填資料夾編號，不填就是最上層。",
+      description: "看公司 Dropbox 某個資料夾裡的子資料夾、試算表、圖片與 PDF。folder 填資料夾編號，不填就是最上層。",
       inputSchema: {
         type: "object",
         properties: {
@@ -409,7 +435,7 @@ function wholeAccountFinders(dropbox: DropboxAccount, fileLines: (files: Dropbox
   ];
 }
 
-/** 讀公司 Dropbox 的試算表與圖片。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
+/** 讀公司 Dropbox 的試算表、圖片與 PDF。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
 export function buildFileTools(
   dropbox: DropboxAccount,
   folders: string[],
@@ -422,7 +448,7 @@ export function buildFileTools(
   const open = ({ file: raw, password }: Record<string, unknown>): Promise<Sheet[]> => {
     const file = numbered[Number(raw) - 1];
     if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
-    if (file.kind !== "sheet") throw new Error("這是圖片，請用 view_company_images");
+    if (file.kind !== "sheet") throw new Error(file.kind === "pdf" ? "這是 PDF，請用 read_company_pdf" : "這是圖片，請用 view_company_images");
     if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
     const n = Number(raw);
     if (!books.has(n)) {
@@ -454,11 +480,11 @@ export function buildFileTools(
   const finders: LunaTool[] = folders.includes(WHOLE_ACCOUNT) ? wholeAccountFinders(dropbox, fileLines) : [
     {
       name: "find_dropbox_files",
-      description: "找公司 Dropbox 裡本群組可讀的檔案，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
+      description: "找公司 Dropbox 裡本群組可讀的檔案，新到舊。type 選 sheet（Excel、CSV）、image（JPG、PNG、WebP）或 pdf。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
       inputSchema: {
         type: "object",
         properties: {
-          type: { type: "string", enum: ["sheet", "image"] },
+          type: { type: "string", enum: ["sheet", "image", "pdf"] },
           keywords: { type: "array", items: { type: "string" }, description: "例如 [\"202611\"]；空陣列列出全部" },
         },
         required: ["type", "keywords"],
@@ -509,6 +535,24 @@ export function buildFileTools(
           }
         }
         return blocks;
+      },
+    },
+    {
+      name: "read_company_pdf",
+      description:
+        `看公司 Dropbox 裡的一份 PDF，版面和文字都看得到，用找檔案時給的編號指定。單檔上限 ${MAX_PDF_BYTES / 1_000_000} MB，每次回覆合計最多 ${MAX_PDF_PAGES} 頁。`,
+      inputSchema: {
+        type: "object",
+        properties: { file: FILE, first_page: FIRST_PAGE },
+        required: ["file"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const file = numbered[Number(input.file) - 1];
+        if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
+        if (file.kind !== "pdf") throw new Error("這不是 PDF");
+        if (file.size > MAX_PDF_BYTES) throw new Error(`檔案超過 ${MAX_PDF_BYTES / 1_000_000} MB，請同事另存較小的 PDF 或截圖`);
+        return readPdf(file.path, await dropbox.download(file.id, MAX_PDF_BYTES), input.first_page, budget);
       },
     },
     {

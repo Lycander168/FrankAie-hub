@@ -3,6 +3,7 @@ import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows
 import { encrypt, getSignature } from "@wecom/crypto";
 import { createHmac } from "node:crypto";
 import { zipSync } from "fflate";
+import { PDFDocument } from "pdf-lib";
 import * as XLSX from "@e965/xlsx";
 import { dropboxAccount, dropboxConnect } from "./account.ts";
 import { claudeBrain } from "./brain.ts";
@@ -369,7 +370,7 @@ Deno.test("Dropbox：列出中文檔名、只下載一次、過長的圖說明�
     await view.run({ url: FOLDER, numbers: [1, 2, 9] }),
   ]);
   assertStringIncludes(result[0] as string, ". G5/WK-G5_02_主圖.jpg");
-  assertStringIncludes(result[0] as string, "共 2 張圖片，另有 1 個");
+  assertStringIncludes(result[0] as string, "共 2 個圖片與 PDF，另有 1 個");
   const blocks = result[1] as Block[];
   assertEquals(blocks.filter((b) => b.type === "image").length, 1);
   assertStringIncludes(JSON.stringify(blocks), "1000x16000 超過");
@@ -512,7 +513,7 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
   const listed: string[][] = [];
   const downloads: string[] = [];
   const budget = new ImageBudget();
-  const [find, view, read, sum] = buildFileTools({
+  const [find, view, , read, sum] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
       browse: () => Promise.reject(new Error("unused")),
     thumbnail: (file) => Promise.resolve(file.size > 5 ? jpeg(1536, 1536) : new Uint8Array(9)),
@@ -566,7 +567,7 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
   const xls = new Uint8Array(XLSX.write(book, { type: "array", bookType: "biff8" }));
   const csv = new TextEncoder().encode("\ufeff品名,數量,金額\n充電器,2,\"1,980\"\n");
   for (const [path, bytes, want] of [["a.xls", xls, "B=3.全部入帳金額"], ["b.csv", csv, "A=充電器"]] as const) {
-    const [find, , read] = buildFileTools({
+    const [find, , , read] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
       browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
@@ -580,7 +581,7 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
 
 const APP = { key: "app-key", secret: "app-secret" };
 
-Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算表與圖片", async () => {
+Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算表、圖片與 PDF", async () => {
   const calls: { url: string; body: string; auth: string }[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -594,17 +595,17 @@ Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算�
     return Promise.resolve(Response.json(
       url.endsWith("/continue")
         ? { entries: [file("b.xls"), file("~$b.xls"), file("去背_c.png")], cursor: "c", has_more: false }
-        : { entries: [file("a.xlsx"), file("發票.pdf"), { ".tag": "folder", name: "x.xlsx" }], cursor: "c", has_more: true },
+        : { entries: [file("a.xlsx"), file("發票.pdf"), file("簡報.pptx"), { ".tag": "folder", name: "x.xlsx" }], cursor: "c", has_more: true },
     ));
   };
   try {
     const account = dropboxAccount(() => Promise.resolve("refresh"), APP);
     const { files, complete } = await account.list(["ns:1/報表"]);
-    assertEquals(files.map((f) => f.path), ["報表/2026/a.xlsx", "報表/2026/b.xls", "報表/2026/去背_c.png"]);
-    assertEquals(files.map((f) => f.kind), ["sheet", "sheet", "image"]);
-    await account.thumbnail({ ...files[2], id: "id:c" });
+    assertEquals(files.map((f) => f.path), ["報表/2026/a.xlsx", "報表/2026/發票.pdf", "報表/2026/b.xls", "報表/2026/去背_c.png"]);
+    assertEquals(files.map((f) => f.kind), ["sheet", "pdf", "sheet", "image"]);
+    await account.thumbnail({ ...files[3], id: "id:c" });
     assert(calls.at(-1)!.url.endsWith("/files/get_thumbnail_v2"));
-    await assertRejects(() => account.thumbnail({ ...files[2], size: 21_000_000 }), Error, "20 MB");
+    await assertRejects(() => account.thumbnail({ ...files[3], size: 21_000_000 }), Error, "20 MB");
     assert(complete);
     assertEquals(calls.filter((c) => c.url.endsWith("/token")).length, 1);
     assertEquals(calls[1].auth, "Bearer short");
@@ -635,7 +636,7 @@ Deno.test("Dropbox 全帳號：搜尋名稱、逐層瀏覽、編號接續，只�
     return Promise.resolve(Response.json(
       path.endsWith("/continue")
         ? { entries: [file("圖.png"), file("報表.xlsx")], has_more: false }
-        : { entries: [folder("2026"), file("合約.pdf")], cursor: "c", has_more: true },
+        : { entries: [folder("2026"), file("合約.docx")], cursor: "c", has_more: true },
     ));
   };
   try {
@@ -685,7 +686,7 @@ Deno.test("Dropbox 全帳號：搜尋名稱、逐層瀏覽、編號接續，只�
 
     for (const [role, who] of [["supplier", "供應商"], ["customer", "客戶"]] as const) {
       const { names, system } = await inspect(role, true, ["/", "ns:1/報表"]);
-      for (const name of ["find_dropbox_files", "open_dropbox_folder", "view_company_images", "read_spreadsheet", "sum_spreadsheet", "generate_images"]) {
+      for (const name of ["find_dropbox_files", "open_dropbox_folder", "view_company_images", "read_company_pdf", "read_spreadsheet", "sum_spreadsheet", "generate_images"]) {
         assert(!names.includes(name), `${role} ${name}`);
       }
       assert(names.includes("create_task"));
@@ -710,7 +711,7 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
     return Promise.resolve(password === "right" ? incomeReport() : null);
   };
   const tools = () => {
-    const [find, , read, sum] = buildFileTools({
+    const [find, , , read, sum] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
       browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
@@ -882,4 +883,112 @@ Deno.test("AI 生圖：附上參考圖、成品標明 AI、受次數限制", asy
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+async function samplePdf(pages: number): Promise<Uint8Array<ArrayBuffer>> {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) doc.addPage([200 + i, 300]);
+  return new Uint8Array(await doc.save());
+}
+
+/** 送給 Claude 的 PDF 各頁寬度，用來確認選到哪幾頁 */
+async function sentWidths(blocks: Block[]): Promise<number[]> {
+  const block = blocks.find((b) => b.type === "document")!;
+  const doc = await PDFDocument.load(block.source.data);
+  return doc.getPages().map((p) => p.getWidth());
+}
+
+Deno.test("讀 PDF：公司 Dropbox 可指定起始頁，頁數上限跨檔案累計，壞檔說明原因", async () => {
+  const contents: Record<string, Uint8Array> = { "id:35": await samplePdf(35), "id:2": await samplePdf(2), "id:bad": new Uint8Array(20) };
+  const file = (id: string, size = 10) => ({ id, kind: "pdf" as const, path: `規格書/${id.slice(3)}.pdf`, size, modified: "2026-12-22" });
+  const downloads: unknown[][] = [];
+  const setup = async () => {
+    const tools = buildFileTools({
+      search: () => Promise.reject(new Error("unused")),
+      browse: () => Promise.reject(new Error("unused")),
+      thumbnail: () => Promise.reject(new Error("unused")),
+      list: () => Promise.resolve({ complete: true, files: [file("id:35"), file("id:2"), file("id:bad"), file("id:big", 97_000_000)] }),
+      download: (...args) => (downloads.push(args), Promise.resolve(contents[args[0]])),
+    }, ["ns:1/a"], new ImageBudget());
+    const tool = (name: string) => tools.find((t) => t.name === name)!;
+    assertStringIncludes(String(await tool("find_dropbox_files").run({ type: "pdf", keywords: [] })), "找到 4 個檔案");
+    return { read: (input: Record<string, unknown>) => tool("read_company_pdf").run(input) as Promise<Block[]>, sheet: tool("read_spreadsheet") };
+  };
+
+  const one = await setup();
+  const head = await one.read({ file: 1 });
+  assertStringIncludes(JSON.stringify(head[0]), "共 35 頁，以下是第 1–30 頁，還有 5 頁沒讀");
+  assertEquals((await sentWidths(head)).length, 30);
+  await assertRejects(() => one.read({ file: 2 }), Error, "30 頁上限");
+
+  const both = await setup();
+  const results = await Promise.allSettled([both.read({ file: 1 }), both.read({ file: 2 })]);
+  assertEquals(results.filter((r) => r.status === "fulfilled").length, 1);
+
+  const two = await setup();
+  assertEquals(await sentWidths(await two.read({ file: 1, first_page: 31 })), [230, 231, 232, 233, 234]);
+  assertEquals(await sentWidths(await two.read({ file: 2 })), [200, 201]);
+  await assertRejects(() => two.read({ file: 2, first_page: 3 }), Error, "共 2 頁");
+  await assertRejects(() => two.read({ file: 3 }), Error, "不是有效的 PDF");
+  await assertRejects(() => two.read({ file: 4 }), Error, "超過 12 MB");
+  await assertRejects(() => two.read({ file: 9 }), Error, "沒有這個檔案編號");
+  await assertRejects(() => two.sheet.run({ file: 1 }) as Promise<string>, Error, "read_company_pdf");
+  assert(downloads.every((d) => d[0] !== "id:big" && d[1] === 12_000_000));
+});
+
+Deno.test("讀 PDF：分享連結的單檔與資料夾都讀得到", async () => {
+  const pdf = await samplePdf(2);
+  const link = "https://www.dropbox.com/scl/fi/a/b.pdf?rlkey=k";
+  const tools = () => {
+    const all = buildImageTools(undefined);
+    return (name: string) => all.find((t) => t.name === name)!;
+  };
+  const single = tools();
+  const { result } = await withFetch(() => ({ body: pdf }), () => single("read_dropbox_pdf").run({ url: link, number: 1 }));
+  assertEquals(await sentWidths(result as Block[]), [200, 201]);
+
+  const zip = zipSync({ "FN/標籤.pdf": pdf, "FN/圖.jpg": jpeg(100, 100), "FN/標籤.ai": new Uint8Array([1]) }) as Uint8Array<ArrayBuffer>;
+  const folder = tools();
+  await withFetch(() => ({ body: zip }), async () => {
+    const listed = String(await folder("list_dropbox_images").run({ url: FOLDER }));
+    assertStringIncludes(listed, "共 2 個圖片與 PDF，另有 1 個");
+    const n = Number(listed.match(/(\d+)\. FN\/標籤\.pdf/)![1]);
+    assertStringIncludes(JSON.stringify(await folder("view_dropbox_images").run({ url: FOLDER, numbers: [n] })), "read_dropbox_pdf");
+    assertEquals(await sentWidths(await folder("read_dropbox_pdf").run({ url: FOLDER, number: n }) as Block[]), [200, 201]);
+  });
+});
+
+Deno.test("讀 PDF：工具結果以文件區塊送給 Claude", async () => {
+  const pdf = await samplePdf(1);
+  // deno-lint-ignore no-explicit-any
+  const requests: any[] = [];
+  const client = new Anthropic({
+    apiKey: "test",
+    maxRetries: 0,
+    fetch: (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      const calls = [{ name: "find_dropbox_files", input: { type: "pdf", keywords: [] } }, { name: "read_company_pdf", input: { file: 1 } }];
+      const call = calls[requests.length - 1];
+      return Promise.resolve(Response.json({
+        id: "msg", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 },
+        ...(call
+          ? { stop_reason: "tool_use", content: [{ type: "tool_use", id: `t${requests.length}`, ...call }] }
+          : { stop_reason: "end_turn", content: [{ type: "text", text: "保固 12 個月" }] }),
+      }));
+    },
+  });
+  const unused = () => Promise.reject(new Error("unused"));
+  const account = {
+    search: unused, browse: unused, thumbnail: unused,
+    list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "pdf" as const, path: "FN.pdf", size: 9, modified: "2026-12-22" }] }),
+    download: () => Promise.resolve(pdf),
+  };
+  const store = { ...fakeStore().store, dropboxFolders: () => Promise.resolve(["ns:1/a"]) };
+  const { text } = await claudeBrain(client, undefined, account)({ store, inbound, role: "internal", sender: "小明", history: [], knowledge: [] });
+  assertEquals(text, "保固 12 個月");
+  const sent = requests[2].messages.at(-1).content[0];
+  assertEquals(sent.type, "tool_result");
+  assert(!sent.is_error);
+  assertEquals(sent.content[1].type, "document");
+  assertEquals(sent.content[1].source.media_type, "application/pdf");
 });

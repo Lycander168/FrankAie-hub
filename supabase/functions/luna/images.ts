@@ -3,13 +3,18 @@ import { Buffer } from "node:buffer";
 export const MAX_IMAGES = 20; // 超過 20 張時 Claude 會改用更嚴的尺寸上限
 const MAX_EDGE = 8000; // Claude 單邊像素上限
 export const MAX_IMAGE_BYTES = 7_000_000; // base64 後約 9.3 MB，低於 Claude 單張上限
+export const MAX_PDF_PAGES = 30; // 每次回覆的 PDF 總頁數，控制費用與時間
 const MAX_TOTAL_BYTES = 15_000_000; // 顧及請求大小與函式記憶體
 
 export type ImageBlock = {
   type: "image";
   source: { type: "base64"; media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string };
 };
-export type Block = { type: "text"; text: string } | ImageBlock;
+export type DocumentBlock = {
+  type: "document";
+  source: { type: "base64"; media_type: "application/pdf"; data: string };
+};
+export type Block = { type: "text"; text: string } | ImageBlock | DocumentBlock;
 
 type MediaType = ImageBlock["source"]["media_type"];
 
@@ -79,11 +84,25 @@ export interface ViewedImage {
   ai?: boolean;
 }
 
-/** 控管一次回覆能看的圖片量。不能看的圖會說明原因，讓 LUNA 如實回報。 */
+/** 控管一次回覆能看的圖片與 PDF 量。不能看的圖會說明原因，讓 LUNA 如實回報。 */
 export class ImageBudget {
   /** 這次回覆看過的圖，編號從 1 開始 */
   readonly viewed: ViewedImage[] = [];
   #bytes = 0;
+  #pdfPages = 0;
+
+  get pdfPagesLeft(): number {
+    return MAX_PDF_PAGES - this.#pdfPages;
+  }
+
+  /** 圖片和 PDF 會放進同一個請求，所以共用大小上限；放不下回傳 false。 */
+  takePdf(bytes: number, pages: number): boolean {
+    // 工具可能同時執行，頁數在這裡再檢查一次
+    if (this.#bytes + bytes > MAX_TOTAL_BYTES || pages > this.pdfPagesLeft) return false;
+    this.#bytes += bytes;
+    this.#pdfPages += pages;
+    return true;
+  }
 
   /** 下載前先檢查，避免白抓 */
   get full(): boolean {

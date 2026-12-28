@@ -2,9 +2,10 @@ import { unzipSync } from "fflate";
 
 const MAX_DOWNLOAD = 80_000_000; // 函式記憶體上限 256 MB
 const TIMEOUT_MS = 60_000;
-const IMAGE_NAME = /\.(jpe?g|png|gif|webp)$/i;
+const READABLE_NAME = /\.(jpe?g|png|gif|webp|pdf)$/i;
 
-export interface DropboxImage {
+/** 連結裡讀得到的檔案：圖片或 PDF */
+export interface LinkedFile {
   name: string;
   size: number;
   modified: string;
@@ -12,7 +13,7 @@ export interface DropboxImage {
 }
 
 export interface DropboxListing {
-  images: DropboxImage[];
+  files: LinkedFile[];
   otherFiles: number;
 }
 
@@ -39,7 +40,7 @@ async function download(url: string): Promise<{ bytes: Uint8Array; name: string 
     await res.body?.cancel();
     throw new Error(`Dropbox 沒有提供檔案（HTTP ${res.status}）。連結可能已失效、需要登入或密碼，或關閉了下載`);
   }
-  const tooLarge = `連結內容超過 ${MAX_DOWNLOAD / 1_000_000} MB，沒有讀取。請改貼裡面只有圖片的子資料夾，或單張圖的連結`;
+  const tooLarge = `連結內容超過 ${MAX_DOWNLOAD / 1_000_000} MB，沒有讀取。請改貼較小的子資料夾，或單一檔案的連結`;
   if (Number(res.headers.get("content-length")) > MAX_DOWNLOAD) {
     await res.body.cancel();
     throw new Error(tooLarge);
@@ -61,21 +62,21 @@ export async function openDropbox(raw: string): Promise<DropboxListing> {
   const { url, isFolder } = parseDropboxUrl(raw);
   const { bytes, name } = await download(url);
   if (!isFolder) {
-    return { images: [{ name, size: bytes.length, modified: "", read: () => bytes }], otherFiles: 0 };
+    return { files: [{ name, size: bytes.length, modified: "", read: () => bytes }], otherFiles: 0 };
   }
   const filenameDecoder = (b: Uint8Array) => new TextDecoder().decode(b); // 中文檔名
-  const images: DropboxImage[] = [];
+  const files: LinkedFile[] = [];
   let otherFiles = 0;
   // filter 一律回 false：只讀目錄，看到哪張才解壓哪張
   unzipSync(bytes, {
     filenameDecoder,
     filter: (f) => {
       if (f.name.endsWith("/")) return false;
-      if (!IMAGE_NAME.test(f.name)) {
+      if (!READABLE_NAME.test(f.name)) {
         otherFiles++;
         return false;
       }
-      images.push({
+      files.push({
         name: f.name.replace(/^\/+/, ""),
         size: f.originalSize,
         modified: Number.isNaN(f.mtime.getTime()) ? "" : f.mtime.toISOString().slice(0, 10),
@@ -84,6 +85,6 @@ export async function openDropbox(raw: string): Promise<DropboxListing> {
       return false;
     },
   });
-  images.sort((a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true }));
-  return { images, otherFiles };
+  files.sort((a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true }));
+  return { files, otherFiles };
 }

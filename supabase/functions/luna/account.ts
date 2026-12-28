@@ -5,6 +5,7 @@ const CONTENT_API = "https://content.dropboxapi.com";
 const SCOPES = "files.metadata.read files.content.read"; // 唯讀
 const SHEET = /\.(xlsx|xls|csv)$/i;
 const IMAGE = /\.(jpe?g|png|webp)$/i;
+const PDF = /\.pdf$/i;
 const MAX_THUMBNAIL_SOURCE = 20_000_000; // Dropbox 不替更大的圖產生縮圖
 export const MAX_FILE_BYTES = 5_000_000;
 const MAX_PAGES = 10; // 每頁最多 2000 個項目
@@ -13,7 +14,7 @@ export const WHOLE_ACCOUNT = "/";
 
 export interface DropboxFile {
   id: string;
-  kind: "sheet" | "image";
+  kind: "sheet" | "image" | "pdf";
   /** 從開放的資料夾起算的路徑 */
   path: string;
   size: number;
@@ -31,11 +32,17 @@ export interface Listing {
   complete: boolean;
 }
 
+const EXTENSIONS: Record<DropboxFile["kind"], string[]> = {
+  sheet: ["xlsx", "xls", "csv"],
+  image: ["jpg", "jpeg", "png", "webp"],
+  pdf: ["pdf"],
+};
+
 // deno-lint-ignore no-explicit-any
 type Entry = any;
 
 function toFile(e: Entry, path: string): DropboxFile | undefined {
-  const kind = SHEET.test(e.name) ? "sheet" : IMAGE.test(e.name) ? "image" : undefined;
+  const kind = SHEET.test(e.name) ? "sheet" : IMAGE.test(e.name) ? "image" : PDF.test(e.name) ? "pdf" : undefined;
   if (e[".tag"] !== "file" || !kind || e.name.startsWith("~$")) return undefined;
   return { id: e.id, kind, path, size: e.size, modified: String(e.server_modified).slice(0, 10) };
 }
@@ -51,7 +58,7 @@ export interface DropboxAccount {
   browse(folderId?: string): Promise<Listing>;
   /** 列出這些資料夾底下可讀的檔案，新到舊；complete 為 false 代表資料夾太大沒列完 */
   list(folders: string[]): Promise<{ files: DropboxFile[]; complete: boolean }>;
-  download(id: string): Promise<Uint8Array>;
+  download(id: string, maxBytes?: number): Promise<Uint8Array>;
   /** 由 Dropbox 縮好的圖，原檔再大也不會耗盡函式記憶體 */
   thumbnail(file: DropboxFile): Promise<Uint8Array>;
 }
@@ -139,7 +146,7 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
         return { entries, complete: !body.has_more };
       };
       const [files, folders] = await Promise.all([
-        find({ file_extensions: kind === "sheet" ? ["xlsx", "xls", "csv"] : ["jpg", "jpeg", "png", "webp"] }),
+        find({ file_extensions: EXTENSIONS[kind] }),
         find({ file_categories: ["folder"] }),
       ]);
       return {
@@ -169,15 +176,15 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
         complete: parts.every((p) => p.complete),
       };
     },
-    async download(id) {
+    async download(id, maxBytes = MAX_FILE_BYTES) {
       const res = await fetch(`${CONTENT_API}/2/files/download`, {
         method: "POST",
         headers: { Authorization: `Bearer ${await accessToken()}`, "Dropbox-API-Arg": JSON.stringify({ path: id }) },
         signal: AbortSignal.timeout(30_000),
       });
-      if (!res.ok || Number(res.headers.get("content-length")) > MAX_FILE_BYTES) {
+      if (!res.ok || Number(res.headers.get("content-length")) > maxBytes) {
         await res.body?.cancel();
-        throw new Error(res.ok ? "檔案超過 5 MB" : `Dropbox 下載失敗（HTTP ${res.status}）`);
+        throw new Error(res.ok ? `檔案超過 ${maxBytes / 1_000_000} MB` : `Dropbox 下載失敗（HTTP ${res.status}）`);
       }
       return new Uint8Array(await res.arrayBuffer());
     },
