@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate";
+import { httpSource, type PdfSource } from "./slim.ts";
 
 const MAX_DOWNLOAD = 80_000_000; // 函式記憶體上限 256 MB
 const TIMEOUT_MS = 60_000;
@@ -10,6 +11,8 @@ export interface LinkedFile {
   size: number;
   modified: string;
   read: () => Uint8Array;
+  /** 只有單一 PDF 的連結有，不必整份下載 */
+  source?: PdfSource;
 }
 
 export interface DropboxListing {
@@ -29,8 +32,8 @@ export function parseDropboxUrl(raw: string): { url: string; isFolder: boolean }
   return { url: url.href, isFolder: /^\/(scl\/fo|sh)\//.test(url.pathname) };
 }
 
-async function download(url: string): Promise<{ bytes: Uint8Array; name: string }> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+async function request(url: string, headers: HeadersInit = {}): Promise<Response & { body: ReadableStream<Uint8Array> }> {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
   const host = new URL(res.url).hostname;
   if (host !== "www.dropbox.com" && !host.endsWith(".dropboxusercontent.com")) {
     await res.body?.cancel();
@@ -40,6 +43,15 @@ async function download(url: string): Promise<{ bytes: Uint8Array; name: string 
     await res.body?.cancel();
     throw new Error(`Dropbox 沒有提供檔案（HTTP ${res.status}）。連結可能已失效、需要登入或密碼，或關閉了下載`);
   }
+  return res as Response & { body: ReadableStream<Uint8Array> };
+}
+
+function fileName(res: Response): string {
+  const encoded = res.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  return encoded ? decodeURIComponent(encoded) : "Dropbox 檔案";
+}
+
+async function readAll(res: Response & { body: ReadableStream<Uint8Array> }): Promise<Uint8Array> {
   const tooLarge = `連結內容超過 ${MAX_DOWNLOAD / 1_000_000} MB，沒有讀取。請改貼較小的子資料夾，或單一檔案的連結`;
   if (Number(res.headers.get("content-length")) > MAX_DOWNLOAD) {
     await res.body.cancel();
@@ -53,14 +65,23 @@ async function download(url: string): Promise<{ bytes: Uint8Array; name: string 
     buffer.set(chunk, total);
     total += chunk.length;
   }
-  const bytes = buffer.subarray(0, total);
-  const encoded = res.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  return { bytes, name: encoded ? decodeURIComponent(encoded) : "Dropbox 檔案" };
+  return buffer.subarray(0, total);
 }
 
 export async function openDropbox(raw: string): Promise<DropboxListing> {
   const { url, isFolder } = parseDropboxUrl(raw);
-  const { bytes, name } = await download(url);
+  const res = await request(url);
+  const name = fileName(res);
+  const size = Number(res.headers.get("content-length"));
+  if (!isFolder && size && (/\.pdf$/i.test(name) || /\.pdf$/i.test(new URL(url).pathname))) {
+    await res.body.cancel();
+    const source = httpSource(size, (range) => request(url, { Range: range }));
+    const read = () => {
+      throw new Error("這是 PDF，請用 read_dropbox_pdf");
+    };
+    return { files: [{ name, size, modified: "", read, source }], otherFiles: 0 };
+  }
+  const bytes = await readAll(res);
   if (!isFolder) {
     return { files: [{ name, size: bytes.length, modified: "", read: () => bytes }], otherFiles: 0 };
   }

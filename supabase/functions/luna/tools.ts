@@ -2,8 +2,9 @@ import { type DropboxAccount, type DropboxFile, type DropboxFolder, type Listing
 import { type DropboxListing, openDropbox, parseDropboxUrl } from "./dropbox.ts";
 import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PDF_PAGES, shownSize } from "./images.ts";
 import { clock } from "./prompt.ts";
-import { MAX_PDF_BYTES, readPdf } from "./pdf.ts";
+import { pdfReader } from "./pdf.ts";
 import type { Mark, Renderer } from "./render.ts";
+import { bytesSource } from "./slim.ts";
 import { parseSheets, pickSheet, readRows, type Sheet, sumRows } from "./sheets.ts";
 import { TASK_STATUSES } from "./types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
@@ -46,6 +47,8 @@ function status(value: unknown): TaskStatus {
 }
 
 const MAX_LISTED = 300;
+const PDF_LIMITS = `大檔也可以，每次回覆合計最多 ${MAX_PDF_PAGES} 頁。一般頁面直接看；版面很大或小字看不清時，用 zoom_page 切格放大再看一次。`;
+const ZOOM_PAGE = { type: "integer", description: "只看這一頁，切成最多 20 格放大（每格算一頁）。填了就不看 first_page" };
 const FIRST_PAGE = { type: "integer", description: "從第幾頁開始，預設 1。上次沒讀完時填下一頁" };
 
 function integers(value: unknown, field: string): number[] {
@@ -162,6 +165,7 @@ export function buildImageTools(
   chat: ImageSource | undefined,
   annotations?: Annotations,
   budget = new ImageBudget(),
+  readPdf = pdfReader(budget),
 ): LunaTool[] {
   // 依序下載，而且只保留最近一個資料夾：兩個同時放會超過函式記憶體
   let opened: { url: string; listing: DropboxListing } | undefined;
@@ -235,13 +239,14 @@ export function buildImageTools(
     {
       name: "read_dropbox_pdf",
       description:
-        `看 Dropbox 連結裡的一份 PDF，版面和文字都看得到。單檔上限 ${MAX_PDF_BYTES / 1_000_000} MB，每次回覆合計最多 ${MAX_PDF_PAGES} 頁。`,
+        `看 Dropbox 連結裡的一份 PDF，版面和文字都看得到。${PDF_LIMITS}`,
       inputSchema: {
         type: "object",
         properties: {
           url: URL_FIELD,
           number: { type: "integer", description: "list_dropbox_images 給的編號" },
           first_page: FIRST_PAGE,
+          zoom_page: ZOOM_PAGE,
         },
         required: ["url", "number"],
         additionalProperties: false,
@@ -249,8 +254,7 @@ export function buildImageTools(
       run: async (input) => {
         const file = (await open(input.url)).files[Number(input.number) - 1];
         if (!file) throw new Error(`沒有編號 ${input.number} 的檔案`);
-        if (file.size > MAX_PDF_BYTES) throw new Error(`檔案超過 ${MAX_PDF_BYTES / 1_000_000} MB，請對方另存較小的 PDF 或截圖`);
-        return readPdf(file.name, file.read(), input.first_page, budget);
+        return readPdf(file.name, file.source ?? bytesSource(file.read()), { firstPage: input.first_page, zoomPage: input.zoom_page });
       },
     },
   ];
@@ -441,6 +445,7 @@ export function buildFileTools(
   folders: string[],
   budget: ImageBudget,
   decrypt: (bytes: Uint8Array, password?: string) => Promise<Uint8Array> = (bytes) => Promise.resolve(bytes),
+  readPdf = pdfReader(budget),
 ): LunaTool[] {
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
   const numbered: DropboxFile[] = [];
@@ -540,10 +545,10 @@ export function buildFileTools(
     {
       name: "read_company_pdf",
       description:
-        `看公司 Dropbox 裡的一份 PDF，版面和文字都看得到，用找檔案時給的編號指定。單檔上限 ${MAX_PDF_BYTES / 1_000_000} MB，每次回覆合計最多 ${MAX_PDF_PAGES} 頁。`,
+        `看公司 Dropbox 裡的一份 PDF，版面和文字都看得到，用找檔案時給的編號指定。${PDF_LIMITS}`,
       inputSchema: {
         type: "object",
-        properties: { file: FILE, first_page: FIRST_PAGE },
+        properties: { file: FILE, first_page: FIRST_PAGE, zoom_page: ZOOM_PAGE },
         required: ["file"],
         additionalProperties: false,
       },
@@ -551,8 +556,7 @@ export function buildFileTools(
         const file = numbered[Number(input.file) - 1];
         if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
         if (file.kind !== "pdf") throw new Error("這不是 PDF");
-        if (file.size > MAX_PDF_BYTES) throw new Error(`檔案超過 ${MAX_PDF_BYTES / 1_000_000} MB，請同事另存較小的 PDF 或截圖`);
-        return readPdf(file.path, await dropbox.download(file.id, MAX_PDF_BYTES), input.first_page, budget);
+        return readPdf(file.path, dropbox.source(file), { firstPage: input.first_page, zoomPage: input.zoom_page });
       },
     },
     {

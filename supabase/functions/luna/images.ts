@@ -12,7 +12,7 @@ export type ImageBlock = {
 };
 export type DocumentBlock = {
   type: "document";
-  source: { type: "base64"; media_type: "application/pdf"; data: string };
+  source: { type: "base64"; media_type: "application/pdf"; data: string } | { type: "file"; file_id: string };
 };
 export type Block = { type: "text"; text: string } | ImageBlock | DocumentBlock;
 

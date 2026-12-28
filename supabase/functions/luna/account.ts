@@ -1,3 +1,4 @@
+import { httpSource, type PdfSource } from "./slim.ts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 const API = "https://api.dropboxapi.com";
@@ -8,6 +9,7 @@ const IMAGE = /\.(jpe?g|png|webp)$/i;
 const PDF = /\.pdf$/i;
 const MAX_THUMBNAIL_SOURCE = 20_000_000; // Dropbox 不替更大的圖產生縮圖
 export const MAX_FILE_BYTES = 5_000_000;
+const TRANSFER_MS = 60_000;
 const MAX_PAGES = 10; // 每頁最多 2000 個項目
 /** dropbox_folders 填這個代表整個帳號，只限一對一私訊 */
 export const WHOLE_ACCOUNT = "/";
@@ -58,7 +60,9 @@ export interface DropboxAccount {
   browse(folderId?: string): Promise<Listing>;
   /** 列出這些資料夾底下可讀的檔案，新到舊；complete 為 false 代表資料夾太大沒列完 */
   list(folders: string[]): Promise<{ files: DropboxFile[]; complete: boolean }>;
-  download(id: string, maxBytes?: number): Promise<Uint8Array>;
+  download(id: string): Promise<Uint8Array>;
+  /** 分段讀大檔，不必整份下載 */
+  source(file: DropboxFile): PdfSource;
   /** 由 Dropbox 縮好的圖，原檔再大也不會耗盡函式記憶體 */
   thumbnail(file: DropboxFile): Promise<Uint8Array>;
 }
@@ -176,18 +180,29 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
         complete: parts.every((p) => p.complete),
       };
     },
-    async download(id, maxBytes = MAX_FILE_BYTES) {
+    async download(id) {
       const res = await fetch(`${CONTENT_API}/2/files/download`, {
         method: "POST",
         headers: { Authorization: `Bearer ${await accessToken()}`, "Dropbox-API-Arg": JSON.stringify({ path: id }) },
         signal: AbortSignal.timeout(30_000),
       });
-      if (!res.ok || Number(res.headers.get("content-length")) > maxBytes) {
+      if (!res.ok || Number(res.headers.get("content-length")) > MAX_FILE_BYTES) {
         await res.body?.cancel();
-        throw new Error(res.ok ? `檔案超過 ${maxBytes / 1_000_000} MB` : `Dropbox 下載失敗（HTTP ${res.status}）`);
+        throw new Error(res.ok ? "檔案超過 5 MB" : `Dropbox 下載失敗（HTTP ${res.status}）`);
       }
       return new Uint8Array(await res.arrayBuffer());
     },
+    source: ({ id, size }) =>
+      httpSource(size, async (range) =>
+        await fetch(`${CONTENT_API}/2/files/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${await accessToken()}`,
+            "Dropbox-API-Arg": JSON.stringify({ path: id }),
+            Range: range,
+          },
+          signal: AbortSignal.timeout(TRANSFER_MS),
+        })),
     async thumbnail({ id, path, size }) {
       if (size > MAX_THUMBNAIL_SOURCE) throw new Error("檔案超過 20 MB，無法讀取");
       // 去背圖保留透明，才能疊在模擬圖的底色上；PNG 較大，所以尺寸小一級

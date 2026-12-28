@@ -3,7 +3,7 @@ import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows
 import { encrypt, getSignature } from "@wecom/crypto";
 import { createHmac } from "node:crypto";
 import { zipSync } from "fflate";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFName, PDFRawStream } from "pdf-lib";
 import * as XLSX from "@e965/xlsx";
 import { dropboxAccount, dropboxConnect } from "./account.ts";
 import { claudeBrain } from "./brain.ts";
@@ -11,6 +11,8 @@ import { parseDropboxUrl } from "./dropbox.ts";
 import { type Deps, handle } from "./handler.ts";
 import { type Block, ImageBudget, shownSize } from "./images.ts";
 import { geminiPainter } from "./gemini.ts";
+import { tiles } from "./pdf.ts";
+import { bytesSource, type PdfSource } from "./slim.ts";
 import { startsWithLuna } from "./line.ts";
 import { buildMockupTools } from "./mockup.ts";
 import { buildPrompt } from "./prompt.ts";
@@ -18,6 +20,10 @@ import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
 import { openLocked } from "./unlock.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
+
+const noSource = () => {
+  throw new Error("unused");
+};
 
 const SECRET = "line-secret";
 const WECOM_TOKEN = "wecom-token";
@@ -515,6 +521,7 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
   const budget = new ImageBudget();
   const [find, view, , read, sum] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
+      source: noSource,
       browse: () => Promise.reject(new Error("unused")),
     thumbnail: (file) => Promise.resolve(file.size > 5 ? jpeg(1536, 1536) : new Uint8Array(9)),
     list: (folders) => {
@@ -569,6 +576,7 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
   for (const [path, bytes, want] of [["a.xls", xls, "B=3.全部入帳金額"], ["b.csv", csv, "A=充電器"]] as const) {
     const [find, , , read] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
+      source: noSource,
       browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path, size: 9, modified: "2026-12-01" }] }),
@@ -713,6 +721,7 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
   const tools = () => {
     const [find, , , read, sum] = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
+      source: noSource,
       browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path: "Order.xlsx", size: 9, modified: "2026-12-01" }] }),
@@ -894,6 +903,7 @@ async function samplePdf(pages: number): Promise<Uint8Array<ArrayBuffer>> {
 /** 送給 Claude 的 PDF 各頁寬度，用來確認選到哪幾頁 */
 async function sentWidths(blocks: Block[]): Promise<number[]> {
   const block = blocks.find((b) => b.type === "document")!;
+  assert(block.source.type === "base64");
   const doc = await PDFDocument.load(block.source.data);
   return doc.getPages().map((p) => p.getWidth());
 }
@@ -901,14 +911,18 @@ async function sentWidths(blocks: Block[]): Promise<number[]> {
 Deno.test("讀 PDF：公司 Dropbox 可指定起始頁，頁數上限跨檔案累計，壞檔說明原因", async () => {
   const contents: Record<string, Uint8Array> = { "id:35": await samplePdf(35), "id:2": await samplePdf(2), "id:bad": new Uint8Array(20) };
   const file = (id: string, size = 10) => ({ id, kind: "pdf" as const, path: `規格書/${id.slice(3)}.pdf`, size, modified: "2026-12-22" });
-  const downloads: unknown[][] = [];
+  const opened: string[] = [];
   const setup = async () => {
     const tools = buildFileTools({
       search: () => Promise.reject(new Error("unused")),
+      source: ({ id, size }) => {
+        opened.push(id);
+        return id === "id:big" ? { ...bytesSource(new Uint8Array()), size } : bytesSource(contents[id]);
+      },
       browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
-      list: () => Promise.resolve({ complete: true, files: [file("id:35"), file("id:2"), file("id:bad"), file("id:big", 97_000_000)] }),
-      download: (...args) => (downloads.push(args), Promise.resolve(contents[args[0]])),
+      list: () => Promise.resolve({ complete: true, files: [file("id:35"), file("id:2"), file("id:bad"), file("id:big", 600_000_000)] }),
+      download: () => Promise.reject(new Error("unused")),
     }, ["ns:1/a"], new ImageBudget());
     const tool = (name: string) => tools.find((t) => t.name === name)!;
     assertStringIncludes(String(await tool("find_dropbox_files").run({ type: "pdf", keywords: [] })), "找到 4 個檔案");
@@ -930,10 +944,10 @@ Deno.test("讀 PDF：公司 Dropbox 可指定起始頁，頁數上限跨檔案�
   assertEquals(await sentWidths(await two.read({ file: 2 })), [200, 201]);
   await assertRejects(() => two.read({ file: 2, first_page: 3 }), Error, "共 2 頁");
   await assertRejects(() => two.read({ file: 3 }), Error, "不是有效的 PDF");
-  await assertRejects(() => two.read({ file: 4 }), Error, "超過 12 MB");
+  await assertRejects(() => two.read({ file: 4 }), Error, "超過 500 MB");
   await assertRejects(() => two.read({ file: 9 }), Error, "沒有這個檔案編號");
   await assertRejects(() => two.sheet.run({ file: 1 }) as Promise<string>, Error, "read_company_pdf");
-  assert(downloads.every((d) => d[0] !== "id:big" && d[1] === 12_000_000));
+  assertEquals(opened.at(-1), "id:big");
 });
 
 Deno.test("讀 PDF：分享連結的單檔與資料夾都讀得到", async () => {
@@ -944,8 +958,25 @@ Deno.test("讀 PDF：分享連結的單檔與資料夾都讀得到", async () =>
     return (name: string) => all.find((t) => t.name === name)!;
   };
   const single = tools();
-  const { result } = await withFetch(() => ({ body: pdf }), () => single("read_dropbox_pdf").run({ url: link, number: 1 }));
-  assertEquals(await sentWidths(result as Block[]), [200, 201]);
+  const ranges: (string | null)[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (_url, init) => {
+    const range = new Headers(init?.headers).get("range");
+    ranges.push(range);
+    const [from, to] = range?.match(/\d+/g)!.map(Number) ?? [0, pdf.length - 1];
+    const res = new Response(pdf.slice(from, to + 1), {
+      status: range ? 206 : 200,
+      headers: { "content-type": "application/pdf", "content-length": String(to + 1 - from) },
+    });
+    Object.defineProperty(res, "url", { value: "https://uc1.dl.dropboxusercontent.com/x" });
+    return Promise.resolve(res);
+  };
+  try {
+    assertEquals(await sentWidths(await single("read_dropbox_pdf").run({ url: link, number: 1 }) as Block[]), [200, 201]);
+    assertEquals(ranges, [null, `bytes=0-${pdf.length - 1}`]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 
   const zip = zipSync({ "FN/標籤.pdf": pdf, "FN/圖.jpg": jpeg(100, 100), "FN/標籤.ai": new Uint8Array([1]) }) as Uint8Array<ArrayBuffer>;
   const folder = tools();
@@ -979,9 +1010,9 @@ Deno.test("讀 PDF：工具結果以文件區塊送給 Claude", async () => {
   });
   const unused = () => Promise.reject(new Error("unused"));
   const account = {
-    search: unused, browse: unused, thumbnail: unused,
+    search: unused, browse: unused, thumbnail: unused, download: unused,
     list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "pdf" as const, path: "FN.pdf", size: 9, modified: "2026-12-22" }] }),
-    download: () => Promise.resolve(pdf),
+    source: () => bytesSource(pdf),
   };
   const store = { ...fakeStore().store, dropboxFolders: () => Promise.resolve(["ns:1/a"]) };
   const { text } = await claudeBrain(client, undefined, account)({ store, inbound, role: "internal", sender: "小明", history: [], knowledge: [] });
@@ -991,4 +1022,107 @@ Deno.test("讀 PDF：工具結果以文件區塊送給 Claude", async () => {
   assert(!sent.is_error);
   assertEquals(sent.content[1].type, "document");
   assertEquals(sent.content[1].source.media_type, "application/pdf");
+});
+
+/** 仿 Illustrator 存的 PDF：畫面內容很少，但夾帶大量編輯資料；artwork 是畫面真正用到的大小 */
+async function illustratorPdf(artwork: number, objectStreams = true): Promise<Uint8Array> {
+  const random = (size: number) => {
+    const b = new Uint8Array(size);
+    for (let i = 0; i < size; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(i + 65536, size)));
+    return b;
+  };
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([1360, 1134]);
+  page.drawText("Folded size 25 mm", { x: 20, y: 20, size: 6 });
+  const add = (bytes: Uint8Array) => doc.context.register(PDFRawStream.of(doc.context.obj({ Length: bytes.length }), bytes));
+  page.node.set(PDFName.of("PieceInfo"), doc.context.obj({ Illustrator: { Private: { Data: add(random(13_000_000)) } } }));
+  page.node.Resources()!.set(PDFName.of("Properties"), doc.context.obj({ Art: add(random(artwork)) }));
+  doc.addPage([300, 300]);
+  return await doc.save({ useObjectStreams: objectStreams });
+}
+
+Deno.test("讀 PDF：大檔只取畫面用到的內容，可分格放大", async () => {
+  for (const objectStreams of [true, false]) {
+    const bytes = await illustratorPdf(1000, objectStreams);
+    const whole = bytesSource(bytes);
+    let read = 0;
+    const source: PdfSource = { ...whole, read: (a, b) => (read += b - a, whole.read(a, b)) };
+    const tools = () =>
+      buildFileTools({
+        search: () => Promise.reject(new Error("unused")),
+        browse: () => Promise.reject(new Error("unused")),
+        thumbnail: () => Promise.reject(new Error("unused")),
+        download: () => Promise.reject(new Error("unused")),
+        source: () => source,
+        list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "pdf", path: "FN彩盒.pdf", size: bytes.length, modified: "2026-12-22" }] }),
+      }, ["ns:1/a"], new ImageBudget());
+    const open = async (input: Record<string, unknown>) => {
+      const all = tools();
+      await all[0].run({ type: "pdf", keywords: [] });
+      return await all.find((t) => t.name === "read_company_pdf")!.run({ file: 1, ...input }) as Block[];
+    };
+    const normal = await open({});
+    assertStringIncludes(JSON.stringify(normal[0]), "共 2 頁，以下是第 1–2 頁。第 1 頁版面很大");
+    assertEquals(await sentWidths(normal), [1360, 300]);
+    assert(read < 1_000_000, `讀了 ${read}`);
+
+    const zoomed = await open({ zoom_page: 1 });
+    assertStringIncludes(JSON.stringify(zoomed[0]), "切成 4 欄 × 4 列共 16 格");
+    const widths = await sentWidths(zoomed);
+    assertEquals(widths.length, 16);
+    assert(widths.every((w) => w < 400));
+    await assertRejects(() => open({ zoom_page: 3 }), Error, "共 2 頁");
+  }
+});
+
+Deno.test("讀 PDF：放大的格子涵蓋整頁、不超過上限", () => {
+  assertEquals(tiles([0, 0, 300, 200], 20).boxes, [[0, 0, 300, 200]]);
+  const { boxes } = tiles([10, 20, 5010, 3020], 20);
+  assert(boxes.length <= 20);
+  assertEquals([Math.min(...boxes.map((b) => b[0])), Math.min(...boxes.map((b) => b[1]))], [10, 20]);
+  assertEquals([Math.max(...boxes.map((b) => b[2])), Math.max(...boxes.map((b) => b[3]))], [5010, 3020]);
+});
+
+Deno.test("讀 PDF：瘦身後仍很大就上傳引用，回覆結束後刪除", async () => {
+  const bytes = await illustratorPdf(13_000_000);
+  const calls: string[] = [];
+  let uploaded = new Uint8Array();
+  // deno-lint-ignore no-explicit-any
+  let last: any;
+  let turn = 0;
+  const client = new Anthropic({
+    apiKey: "test",
+    maxRetries: 0,
+    fetch: async (url, init) => {
+      const { pathname } = new URL(String(url));
+      calls.push(`${init?.method?.toUpperCase()} ${pathname}`);
+      if (pathname === "/v1/files") {
+        const form = await new Response(init!.body as BodyInit, { headers: new Headers(init!.headers) }).formData();
+        assertEquals(form.get("expires_in_seconds"), "3600");
+        uploaded = new Uint8Array(await (form.get("file") as File).arrayBuffer());
+        return Response.json({ id: "file_1" });
+      }
+      if (pathname.startsWith("/v1/files/")) return Response.json({ id: "file_1", type: "file_deleted" });
+      last = JSON.parse(String(init?.body));
+      const call = [{ name: "find_dropbox_files", input: { type: "pdf", keywords: [] } }, { name: "read_company_pdf", input: { file: 1 } }][turn++];
+      return Response.json({
+        id: "msg", type: "message", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 1 },
+        ...(call
+          ? { stop_reason: "tool_use", content: [{ type: "tool_use", id: `t${turn}`, ...call }] }
+          : { stop_reason: "end_turn", content: [{ type: "text", text: "看完了" }] }),
+      });
+    },
+  });
+  const unused = () => Promise.reject(new Error("unused"));
+  const account = {
+    search: unused, browse: unused, thumbnail: unused, download: unused, source: () => bytesSource(bytes),
+    list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "pdf" as const, path: "FN.pdf", size: bytes.length, modified: "2026-12-22" }] }),
+  };
+  const store = { ...fakeStore().store, dropboxFolders: () => Promise.resolve(["ns:1/a"]) };
+  const { text } = await claudeBrain(client, undefined, account)({ store, inbound, role: "internal", sender: "小明", history: [], knowledge: [] });
+  assertEquals(text, "看完了");
+  assertEquals(last.messages.at(-1).content[0].content[1].source, { type: "file", file_id: "file_1" });
+  assertEquals((await PDFDocument.load(uploaded)).getPageCount(), 2);
+  assert(uploaded.length > 13_000_000 && uploaded.length < 13_100_000, String(uploaded.length));
+  assertEquals(calls.at(-1), "DELETE /v1/files/file_1");
 });

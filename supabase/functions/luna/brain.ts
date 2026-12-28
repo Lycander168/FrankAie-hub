@@ -4,6 +4,7 @@ import { type DropboxAccount, WHOLE_ACCOUNT } from "./account.ts";
 import type { Painter } from "./gemini.ts";
 import { ImageBudget } from "./images.ts";
 import { buildMockupTools } from "./mockup.ts";
+import { claudeUploads, pdfReader } from "./pdf.ts";
 import type { Renderer } from "./render.ts";
 import { buildImageTools, buildFileTools, buildPdfTools, buildTools } from "./tools.ts";
 import { buildPrompt, externalRules, SYSTEM_PROMPT } from "./prompt.ts";
@@ -29,6 +30,8 @@ export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: Dr
     const { fetchImage } = inbound;
     const attached = new Map<string, string>();
     const budget = new ImageBudget();
+    const uploads = claudeUploads(client);
+    const readPdf = pdfReader(budget, uploads);
     const pdfs: string[] = [];
     // 公司 Dropbox 只給內部對話；整個帳號再限一對一私訊，誤填在群組時不生效
     const folders = (dropbox && internal ? await store.dropboxFolders() : []).filter((f) => f !== WHOLE_ACCOUNT || inbound.direct);
@@ -38,10 +41,11 @@ export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: Dr
         fetchImage && { ids: imageIds, fetch: fetchImage },
         renderer && { render: renderer.annotate, save: store.saveAnnotation, results: attached },
         budget,
+        readPdf,
       ),
       ...(renderer ? buildMockupTools(store, renderer.mockup, budget, attached, internal ? painter : undefined) : []),
       ...(renderer ? buildPdfTools(store, renderer.pdf, pdfs) : []),
-      ...(dropbox && folders.length > 0 ? buildFileTools(dropbox, folders, budget, (bytes, password) => openLocked(bytes, password, unlock, store)) : []),
+      ...(dropbox && folders.length > 0 ? buildFileTools(dropbox, folders, budget, (bytes, password) => openLocked(bytes, password, unlock, store), readPdf) : []),
     ];
     // 聊天重視速度；可能要看圖校稿或讀報表時多花一點時間，換取準確度
     const needsCare = imageIds.length > 0 || folders.length > 0 ||
@@ -59,7 +63,7 @@ export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: Dr
       // deno-lint-ignore no-explicit-any
       tools: tools.map((t) => betaTool(t as any)),
       messages: [{ role: "user", content: buildPrompt(inbound, sender, history, new Date()) }],
-    }, { signal: AbortSignal.timeout(DEADLINE_MS) });
+    }, { signal: AbortSignal.timeout(DEADLINE_MS) }).runUntilDone().finally(() => uploads.cleanup());
 
     if (message.stop_reason !== "end_turn") {
       throw new Error(`Claude stopped early: ${message.stop_reason}`);
