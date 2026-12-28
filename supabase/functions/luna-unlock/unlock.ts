@@ -7,6 +7,7 @@ export class UnlockError extends Error {}
 
 const WRONG = "密碼不正確";
 const UNSUPPORTED = "不支援這種加密方式，請另存成一般密碼保護的 .xlsx";
+const NO_IV = Buffer.alloc(0); // 正式環境的 Deno 較舊，ECB 模式傳 null 會出錯
 const MAX_SPINS = 200_000; // Excel 用 100,000；再高會用完 CPU 額度
 const SEGMENT = 4096;
 const VERIFIER_INPUT = Buffer.from("fea7d2763b4b9e79", "hex");
@@ -44,7 +45,7 @@ const fit = (b: Uint8Array, length: number) => {
   return out;
 };
 
-function decipher(mode: "cbc" | "ecb", key: Uint8Array, iv: Uint8Array | null, data: Uint8Array): Buffer {
+function decipher(mode: "cbc" | "ecb", key: Uint8Array, iv: Uint8Array, data: Uint8Array): Buffer {
   const c = createDecipheriv(`aes-${key.length * 8}-${mode}`, key, iv);
   c.setAutoPadding(false);
   return Buffer.concat([c.update(data.subarray(0, data.length - data.length % 16)), c.final()]);
@@ -111,9 +112,9 @@ function standard(info: Buffer, body: Buffer, password: string): Buffer {
     return hash("sha1", pad);
   };
   const key = Buffer.concat([derive(0x36), derive(0x5c)]).subarray(0, keyBytes);
-  const digest = hash("sha1", decipher("ecb", key, null, verifier));
-  if (!same(digest, decipher("ecb", key, null, verifierHash).subarray(0, 20))) throw new UnlockError(WRONG);
-  return decipher("ecb", key, null, body);
+  const digest = hash("sha1", decipher("ecb", key, NO_IV, verifier));
+  if (!same(digest, decipher("ecb", key, NO_IV, verifierHash).subarray(0, 20))) throw new UnlockError(WRONG);
+  return decipher("ecb", key, NO_IV, body);
 }
 
 /** 解開有開啟密碼的 .xlsx，回傳一般的 .xlsx 內容。 */
