@@ -36,6 +36,12 @@ LINE 群組 ──────┐
 - 對話保留 30 天，每次回覆後清除過期訊息。LINE 收回的訊息會同步刪除。
 - 每個對話每小時的回覆次數有上限，避免費用失控。
 
+## 有密碼的 Excel
+
+- 同事在對話裡給密碼，LUNA 就能自己開 `.xlsx`。開成功的密碼記在 `luna_groups.file_passwords`（明文，只有後端讀得到，每個對話最多 5 組），之後自動套用。
+- 只限該對話使用。要讓 LUNA 忘記，把 `file_passwords` 清成 `{}`；對話紀錄裡的密碼訊息在 30 天保留期滿後刪除。
+- 不支援有密碼的舊版 `.xls`。
+
 ## 權限分級
 
 等級設在 `luna_groups.role`，以整個群組或私訊為單位，不分個人。**只要對話裡有外部的人，就要設成外部等級。**
@@ -66,7 +72,7 @@ LINE 群組 ──────┐
    | `GEMINI_API_KEY` | Google AI Studio（選用，AI 生圖才需要） |
 
    只設定其中一個平台也能運作。
-3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf --use-api`。`luna-render` 負責畫標註圖與模擬圖、`luna-pdf` 負責排版 PDF，都只接受 `luna` 內部呼叫。
+3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf luna-unlock --use-api`。`luna-render` 負責畫標註圖與模擬圖、`luna-pdf` 負責排版 PDF、`luna-unlock` 負責解開有密碼的 Excel，都只接受 `luna` 內部呼叫。
 4. **接 LINE**：建議另開一個內部專用官方帳號，不要用對客戶的帳號。
    - Webhook URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/line`，並開啟 Use webhook。
    - 開啟 Allow bot to join group chats，關閉自動回應訊息。
@@ -99,7 +105,7 @@ LINE 群組 ──────┐
 ## 開發
 
 ```bash
-cd supabase/functions/luna        # 或 luna-render、luna-pdf
+cd supabase/functions/luna        # 或 luna-render、luna-pdf、luna-unlock
 deno check *.ts
 deno test --allow-env --allow-read --allow-sys
 ```

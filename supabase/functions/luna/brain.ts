@@ -9,11 +9,14 @@ import { buildImageTools, buildFileTools, buildPdfTools, buildTools } from "./to
 import { buildPrompt, externalRules, SYSTEM_PROMPT } from "./prompt.ts";
 import type { Think } from "./handler.ts";
 import { IMAGE_MARK } from "./types.ts";
+import { openLocked, type Unlock } from "./unlock.ts";
 
 const MODEL = "claude-opus-5-6";
 const DEADLINE_MS = 110_000; // Supabase 免費方案的函式上限是 150 秒
 
-export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: DropboxAccount, painter?: Painter): Think {
+const noUnlock: Unlock = () => Promise.reject(new Error("解密功能還沒設定"));
+
+export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: DropboxAccount, painter?: Painter, unlock: Unlock = noUnlock): Think {
   return async ({ store, inbound, role, sender, history, knowledge }) => {
     const internal = role === "internal";
     const system = [
@@ -38,7 +41,7 @@ export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: Dr
       ),
       ...(renderer ? buildMockupTools(store, renderer.mockup, budget, attached, internal ? painter : undefined) : []),
       ...(renderer ? buildPdfTools(store, renderer.pdf, pdfs) : []),
-      ...(dropbox && folders.length > 0 ? buildFileTools(dropbox, folders, budget) : []),
+      ...(dropbox && folders.length > 0 ? buildFileTools(dropbox, folders, budget, (bytes, password) => openLocked(bytes, password, unlock, store)) : []),
     ];
     // 聊天重視速度；可能要看圖校稿或讀報表時多花一點時間，換取準確度
     const needsCare = imageIds.length > 0 || folders.length > 0 ||

@@ -15,6 +15,7 @@ import { buildMockupTools } from "./mockup.ts";
 import { buildPrompt } from "./prompt.ts";
 import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
+import { openLocked } from "./unlock.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
 
 const SECRET = "line-secret";
@@ -62,6 +63,8 @@ function fakeStore(approved = true, role: Role = "internal") {
     listAnnotations: () => Promise.resolve(annotations),
     reserveAiImage: () => Promise.resolve(true),
     dropboxFolders: () => Promise.resolve([]),
+    filePasswords: () => Promise.resolve([]),
+    saveFilePassword: () => Promise.resolve(),
     purgeExpired: () => Promise.resolve(),
   };
   return { store, messages, tasks, labels };
@@ -691,6 +694,45 @@ Deno.test("Dropbox 全帳號：搜尋名稱、逐層瀏覽、編號接續，只�
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可再開，之後自動套用", async () => {
+  // 只需要看起來像加密檔；真正的解密在 luna-unlock 測試
+  const locked = new Uint8Array([0xd0, 0xcf, ...new Uint8Array(new Uint16Array([..."EncryptionInfo"].map((c) => c.charCodeAt(0))).buffer)]);
+  const saved: string[] = [];
+  const tried: string[] = [];
+  const store = {
+    filePasswords: () => Promise.resolve([...saved]),
+    saveFilePassword: (p: string) => (saved.unshift(p), Promise.resolve()),
+  };
+  const unlock = (_: Uint8Array, password: string) => {
+    tried.push(password);
+    return Promise.resolve(password === "right" ? incomeReport() : null);
+  };
+  const tools = () => {
+    const [find, , read, sum] = buildFileTools({
+      search: () => Promise.reject(new Error("unused")),
+      browse: () => Promise.reject(new Error("unused")),
+      thumbnail: () => Promise.reject(new Error("unused")),
+      list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path: "Order.xlsx", size: 9, modified: "2026-12-01" }] }),
+      download: () => Promise.resolve(locked),
+    }, ["ns:1/a"], new ImageBudget(), (bytes, password) => openLocked(bytes, password, unlock, store));
+    return { find, read, sum };
+  };
+  const { find, read, sum } = tools();
+  await find.run({ type: "sheet", keywords: [] });
+  await assertRejects(() => read.run({ file: 1 }) as Promise<string>, Error, "這個檔案有密碼");
+  await assertRejects(() => read.run({ file: 1, password: "wrong" }) as Promise<string>, Error, "密碼不正確");
+  assertEquals(saved, []);
+  assertStringIncludes(String(await read.run({ file: 1, password: "right", sheet: "Income" })), "錢包入帳金額");
+  assertEquals(saved, ["right"]);
+  await sum.run({ file: 1, sheet: "Income", header_row: 2, columns: ["E"] });
+  assertEquals(tried, ["wrong", "right"]);
+
+  const next = tools();
+  await next.find.run({ type: "sheet", keywords: [] });
+  assertStringIncludes(String(await next.read.run({ file: 1, sheet: "Income" })), "錢包入帳金額");
+  assertEquals(await openLocked(incomeReport(), undefined, unlock, store), incomeReport());
 });
 
 Deno.test("Dropbox 授權：沒有有效 state 不能連線，state 只能用一次", async () => {

@@ -86,6 +86,9 @@ export interface GroupStore {
   reserveAiImage(prompt: string): Promise<boolean>;
   /** 本群組開放讀取的公司 Dropbox 資料夾，預設沒有 */
   dropboxFolders(): Promise<string[]>;
+  /** 這個對話成功開過檔案的密碼，新到舊 */
+  filePasswords(): Promise<string[]>;
+  saveFilePassword(password: string): Promise<void>;
   purgeExpired(): Promise<void>;
 }
 

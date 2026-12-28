@@ -410,22 +410,35 @@ function wholeAccountFinders(dropbox: DropboxAccount, fileLines: (files: Dropbox
 }
 
 /** 讀公司 Dropbox 的試算表與圖片。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
-export function buildFileTools(dropbox: DropboxAccount, folders: string[], budget: ImageBudget): LunaTool[] {
+export function buildFileTools(
+  dropbox: DropboxAccount,
+  folders: string[],
+  budget: ImageBudget,
+  decrypt: (bytes: Uint8Array, password?: string) => Promise<Uint8Array> = (bytes) => Promise.resolve(bytes),
+): LunaTool[] {
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
   const numbered: DropboxFile[] = [];
   const books = new Map<number, Promise<Sheet[]>>();
-  const open = (raw: unknown): Promise<Sheet[]> => {
+  const open = ({ file: raw, password }: Record<string, unknown>): Promise<Sheet[]> => {
     const file = numbered[Number(raw) - 1];
     if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
     if (file.kind !== "sheet") throw new Error("這是圖片，請用 view_company_images");
     if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
     const n = Number(raw);
     if (!books.has(n)) {
-      books.set(n, dropbox.download(file.id).then((bytes) => parseSheets(bytes, file.path)));
+      const book = dropbox.download(file.id)
+        .then((bytes) => decrypt(bytes, password === undefined ? undefined : String(password)))
+        .then((bytes) => parseSheets(bytes, file.path));
+      books.set(n, book);
+      book.catch(() => books.delete(n)); // 補上密碼後可以再試
     }
     return books.get(n)!;
   };
   const FILE = { type: "integer", description: "找檔案時給的檔案編號" };
+  const PASSWORD = {
+    type: "string",
+    description: "檔案的開啟密碼，照同事在對話裡給的填。之前開過的檔案會自動套用，不用填。不要自己猜",
+  };
   const SHEET = { type: "string", description: "工作表名稱，不填就是第一個" };
   const COLUMN = { type: "string", description: "欄位代號，例如 J" };
 
@@ -503,12 +516,12 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[], budge
       description: "讀試算表內容，每次最多 100 列，會標出列號與欄位代號。買家個資已自動隱藏。要加總請用 sum_spreadsheet，不用讀完每一列。",
       inputSchema: {
         type: "object",
-        properties: { file: FILE, sheet: SHEET, start_row: { type: "integer", description: "從第幾列開始，預設 1" } },
+        properties: { file: FILE, password: PASSWORD, sheet: SHEET, start_row: { type: "integer", description: "從第幾列開始，預設 1" } },
         required: ["file"],
         additionalProperties: false,
       },
       run: async (input) => {
-        const sheets = await open(input.file);
+        const sheets = await open(input);
         const start = Number.isInteger(input.start_row) ? input.start_row as number : 1;
         return readRows(sheets, pickSheet(sheets, input.sheet), start);
       },
@@ -520,6 +533,7 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[], budge
         type: "object",
         properties: {
           file: FILE,
+          password: PASSWORD,
           sheet: SHEET,
           header_row: { type: "integer", description: "標題列的列號，從下一列開始計算" },
           columns: { type: "array", items: COLUMN, description: "要加總的欄位代號" },
@@ -531,7 +545,7 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[], budge
       run: async (input) => {
         if (!Number.isInteger(input.header_row)) throw new Error("header_row 必須是整數");
         if (!Array.isArray(input.columns) || input.columns.length === 0) throw new Error("columns 必須是非空陣列");
-        const sheets = await open(input.file);
+        const sheets = await open(input);
         return sumRows(pickSheet(sheets, input.sheet), {
           headerRow: input.header_row as number,
           columns: input.columns.map((c) => String(c).toUpperCase()),

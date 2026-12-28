@@ -3,6 +3,7 @@ import type { GroupStore, OpenStore, Platform } from "./types.ts";
 
 const RETENTION_DAYS = 30;
 const AI_IMAGES_PER_DAY = 30; // 每個群組，避免費用失控
+const MAX_PASSWORDS = 5; // 每開一個檔案會逐一試，不能太多
 const TASK_COLUMNS = "id, title, assignee, due_date, status";
 
 function check<T>(result: { data: T; error: { message: string } | null }): T {
@@ -98,6 +99,14 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         if ((count ?? 0) >= AI_IMAGES_PER_DAY) return false;
         check(await sb.from("luna_ai_images").insert({ ...group, prompt }));
         return true;
+      },
+      async filePasswords() {
+        return check(await sb.from("luna_groups").select("file_passwords").match(group).single())?.file_passwords ?? [];
+      },
+      async saveFilePassword(password) {
+        const saved: string[] = await this.filePasswords();
+        const next = [password, ...saved.filter((p) => p !== password)].slice(0, MAX_PASSWORDS);
+        check(await sb.from("luna_groups").update({ file_passwords: next }).match(group));
       },
       async dropboxFolders() {
         const row = check(await sb.from("luna_groups").select("dropbox_folders").match(group).single());
