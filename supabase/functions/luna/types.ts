@@ -1,5 +1,8 @@
 export type Platform = "line" | "wecom";
 
+/** 對話的權限等級，由管理員設定。內部看得到公司資料；供應商與客戶是外部。 */
+export type Role = "internal" | "supplier" | "customer";
+
 export interface Reply {
   text: string;
   /** 公開圖片網址 */
@@ -62,8 +65,8 @@ export interface Annotation {
 
 /** 所有方法都綁定單一群組或私訊，模型無法指定其他對話。 */
 export interface GroupStore {
-  /** 首次見到的群組或私訊會登記為未核准 */
-  isApproved(): Promise<boolean>;
+  /** 首次見到的群組或私訊會登記為未核准；未核准時回傳 null */
+  access(): Promise<Role | null>;
   /** 還沒有名稱時才填，不覆蓋管理員填的 */
   fillLabel(label: string): Promise<void>;
   /** 存入訊息；重複的 messageId 回傳 false */
@@ -74,7 +77,8 @@ export interface GroupStore {
   createTask(task: Omit<Task, "id" | "status">, createdBy: string): Promise<Task>;
   listTasks(includeClosed: boolean): Promise<Task[]>;
   updateTask(id: number, patch: TaskPatch): Promise<Task | null>;
-  knowledge(): Promise<{ topic: string; content: string }[]>;
+  /** 只回傳開放給這個等級的公司資料 */
+  knowledge(role: Role): Promise<{ topic: string; content: string }[]>;
   saveAnnotation(name: string, url: string): Promise<void>;
   /** 舊到新 */
   listAnnotations(): Promise<Annotation[]>;

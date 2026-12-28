@@ -15,19 +15,19 @@ import { buildMockupTools } from "./mockup.ts";
 import { buildPrompt } from "./prompt.ts";
 import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
-import type { Annotation, ChatLine, GroupStore, Inbound, Task } from "./types.ts";
+import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
 
 const SECRET = "line-secret";
 const WECOM_TOKEN = "wecom-token";
 const AES_KEY = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 
-function fakeStore(approved = true) {
+function fakeStore(approved = true, role: Role = "internal") {
   const messages: (ChatLine & { id: string })[] = [];
   const tasks: Task[] = [];
   const annotations: Annotation[] = [];
   const labels: string[] = [];
   const store: GroupStore = {
-    isApproved: () => Promise.resolve(approved),
+    access: () => Promise.resolve(approved ? role : null),
     fillLabel: (label) => {
       labels.push(label);
       return Promise.resolve();
@@ -203,6 +203,30 @@ Deno.test("私訊：收回訊息會同步刪除；多人聊天室仍不處理", 
   assertEquals((await send(lineRequest([room]), store, never)).opened, []);
 });
 
+Deno.test("權限等級：依等級取公司資料，外部每小時上限較低", async () => {
+  for (const [role, limit] of [["internal", 60], ["supplier", 20], ["customer", 20]] as const) {
+    const { store, messages } = fakeStore(true, role);
+    const asked: Role[] = [];
+    store.knowledge = (r) => {
+      asked.push(r);
+      return Promise.resolve([]);
+    };
+    const fill = (n: number) => {
+      while (messages.length < n) {
+        messages.push({ id: `l${messages.length}`, sender: "LUNA", content: "", isLuna: true, createdAt: "2026-12-22T02:00:00Z" });
+      }
+    };
+    fill(limit - 1);
+    await send(lineRequest([lineText("1", "luna 嗨")]), store, (ctx) => {
+      assertEquals(ctx.role, role);
+      return Promise.resolve({ text: "ok" });
+    });
+    assertEquals(asked, [role]);
+    const { calls } = await send(lineRequest([lineText("2", "luna 嗨")]), store, never);
+    assertStringIncludes(calls.at(-1)!.body, "上限");
+  }
+});
+
 Deno.test("AI 失敗時據實回報，不假裝完成", async () => {
   const { store } = fakeStore();
   const { calls } = await send(lineRequest([lineText("1", "luna 建任務")]), store, never);
@@ -280,7 +304,7 @@ Deno.test("AI 迴圈：呼叫工具寫入任務後才回覆", async () => {
       }));
     },
   });
-  const reply = await claudeBrain(client)({ store, inbound, sender: "小明", history: [], knowledge: [] });
+  const reply = await claudeBrain(client)({ store, inbound, role: "internal", sender: "小明", history: [], knowledge: [] });
   assertEquals(reply, { text: "已建立 #1", images: [] });
   assertEquals(tasks[0].title, "確認包裝稿");
   const result = requests[1].messages.at(-1).content[0];
@@ -486,6 +510,8 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
   const downloads: string[] = [];
   const budget = new ImageBudget();
   const [find, view, read, sum] = buildFileTools({
+      search: () => Promise.reject(new Error("unused")),
+      browse: () => Promise.reject(new Error("unused")),
     thumbnail: (file) => Promise.resolve(file.size > 5 ? jpeg(1536, 1536) : new Uint8Array(9)),
     list: (folders) => {
       listed.push(folders);
@@ -538,6 +564,8 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
   const csv = new TextEncoder().encode("\ufeff品名,數量,金額\n充電器,2,\"1,980\"\n");
   for (const [path, bytes, want] of [["a.xls", xls, "B=3.全部入帳金額"], ["b.csv", csv, "A=充電器"]] as const) {
     const [find, , read] = buildFileTools({
+      search: () => Promise.reject(new Error("unused")),
+      browse: () => Promise.reject(new Error("unused")),
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path, size: 9, modified: "2026-12-01" }] }),
       download: () => Promise.resolve(bytes),
@@ -578,6 +606,88 @@ Deno.test("Dropbox 帳號：換發短期權杖一次、翻頁、只列出試算�
     assertEquals(calls.filter((c) => c.url.endsWith("/token")).length, 1);
     assertEquals(calls[1].auth, "Bearer short");
     await assertRejects(() => dropboxAccount(() => Promise.resolve(null), APP).list(["ns:1/報表"]), Error, "還沒完成授權");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+Deno.test("Dropbox 全帳號：搜尋名稱、逐層瀏覽、編號接續，只給私訊", async () => {
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  const realFetch = globalThis.fetch;
+  const folder = (name: string) => ({ ".tag": "folder", id: `id:${name}`, name, path_display: `/公司/${name}` });
+  const file = (name: string) => ({
+    ".tag": "file", id: `id:${name}`, name, path_display: `/公司/報表/${name}`, size: 5000, server_modified: "2026-12-10T01:00:00Z",
+  });
+  globalThis.fetch = (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/token")) return Promise.resolve(Response.json({ access_token: "short", expires_in: 14400 }));
+    const body = JSON.parse(String(init?.body));
+    calls.push({ path, body });
+    if (path.endsWith("/search_v2")) {
+      const hits = body.options.file_categories ? [folder("報表")] : [file("報表.xlsx"), file("~$報表.xlsx")];
+      return Promise.resolve(Response.json({
+        matches: hits.map((metadata) => ({ metadata: { ".tag": "metadata", metadata } })), has_more: false,
+      }));
+    }
+    return Promise.resolve(Response.json(
+      path.endsWith("/continue")
+        ? { entries: [file("圖.png"), file("報表.xlsx")], has_more: false }
+        : { entries: [folder("2026"), file("合約.pdf")], cursor: "c", has_more: true },
+    ));
+  };
+  try {
+    const account = dropboxAccount(() => Promise.resolve("refresh"), APP);
+    const [find, browse] = buildFileTools(account, ["/"], new ImageBudget());
+    await assertRejects(() => find.run({ type: "sheet", keywords: [] }) as Promise<string>, Error, "關鍵字");
+    await assertRejects(() => browse.run({ folder: 1 }) as Promise<string>, Error, "沒有這個資料夾編號");
+    assertEquals(
+      await find.run({ type: "sheet", keywords: ["報表"] }),
+      "資料夾 1 個\n資料夾1. /公司/報表\n檔案 1 個\n1. /公司/報表/報表.xlsx（2026-12-10 5 KB）",
+    );
+    assertEquals(
+      await browse.run({ folder: 1 }),
+      "資料夾 1 個\n資料夾2. /公司/2026\n檔案 2 個\n2. /公司/報表/圖.png（2026-12-10 5 KB）\n1. /公司/報表/報表.xlsx（2026-12-10 5 KB）",
+    );
+    assertStringIncludes(String(await browse.run({ keywords: ["圖"] })), "資料夾 0 個\n檔案 1 個\n2. ");
+    assertEquals(calls.filter((c) => c.path.endsWith("/list_folder")).map((c) => c.body.path), ["id:報表", ""]);
+
+    // 只有內部的一對一私訊拿得到整個帳號
+    const inspect = async (role: Role, direct: boolean, dropboxFolders: string[]) => {
+      // deno-lint-ignore no-explicit-any
+      let sent: any;
+      const client = new Anthropic({
+        apiKey: "test",
+        maxRetries: 0,
+        fetch: (_url, init) => {
+          sent = JSON.parse(String(init?.body));
+          return Promise.resolve(Response.json({
+            id: "msg", type: "message", role: "assistant", model: "m", stop_reason: "end_turn",
+            content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 },
+          }));
+        },
+      });
+      const unused = () => Promise.reject(new Error("unused"));
+      const renderer = { annotate: unused, mockup: unused, pdf: unused };
+      const store = { ...fakeStore().store, dropboxFolders: () => Promise.resolve(dropboxFolders) };
+      await claudeBrain(client, renderer, account, unused)({
+        store, inbound: { ...inbound, direct }, role, sender: "小明", history: [], knowledge: [],
+      });
+      return { names: sent.tools.map((t: { name: string }) => t.name) as string[], system: String(sent.system) };
+    };
+    assert((await inspect("internal", true, ["/"])).names.includes("open_dropbox_folder"));
+    assert(!(await inspect("internal", false, ["/"])).names.includes("find_dropbox_files"));
+    const inside = await inspect("internal", false, ["ns:1/報表"]);
+    assert(inside.names.includes("find_dropbox_files") && inside.names.includes("generate_images"));
+    assert(!inside.system.includes("這是外部對話"));
+
+    for (const [role, who] of [["supplier", "供應商"], ["customer", "客戶"]] as const) {
+      const { names, system } = await inspect(role, true, ["/", "ns:1/報表"]);
+      for (const name of ["find_dropbox_files", "open_dropbox_folder", "view_company_images", "read_spreadsheet", "sum_spreadsheet", "generate_images"]) {
+        assert(!names.includes(name), `${role} ${name}`);
+      }
+      assert(names.includes("create_task"));
+      assertStringIncludes(system, `這是外部對話（${who}）`);
+    }
   } finally {
     globalThis.fetch = realFetch;
   }

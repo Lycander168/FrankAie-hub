@@ -8,6 +8,8 @@ const IMAGE = /\.(jpe?g|png|webp)$/i;
 const MAX_THUMBNAIL_SOURCE = 20_000_000; // Dropbox 不替更大的圖產生縮圖
 export const MAX_FILE_BYTES = 5_000_000;
 const MAX_PAGES = 10; // 每頁最多 2000 個項目
+/** dropbox_folders 填這個代表整個帳號，只限一對一私訊 */
+export const WHOLE_ACCOUNT = "/";
 
 export interface DropboxFile {
   id: string;
@@ -18,7 +20,35 @@ export interface DropboxFile {
   modified: string;
 }
 
+export interface DropboxFolder {
+  id: string;
+  path: string;
+}
+
+export interface Listing {
+  files: DropboxFile[];
+  folders: DropboxFolder[];
+  complete: boolean;
+}
+
+// deno-lint-ignore no-explicit-any
+type Entry = any;
+
+function toFile(e: Entry, path: string): DropboxFile | undefined {
+  const kind = SHEET.test(e.name) ? "sheet" : IMAGE.test(e.name) ? "image" : undefined;
+  if (e[".tag"] !== "file" || !kind || e.name.startsWith("~$")) return undefined;
+  return { id: e.id, kind, path, size: e.size, modified: String(e.server_modified).slice(0, 10) };
+}
+
+const toFolder = (e: Entry): DropboxFolder => ({ id: e.id, path: e.path_display ?? e.name });
+
+const byNewest = (a: DropboxFile, b: DropboxFile) => b.modified.localeCompare(a.modified);
+
 export interface DropboxAccount {
+  /** 在整個帳號搜尋檔名與資料夾名稱 */
+  search(query: string, kind: DropboxFile["kind"]): Promise<Listing>;
+  /** 看單一資料夾的下一層，不填就是最上層 */
+  browse(folderId?: string): Promise<Listing>;
   /** 列出這些資料夾底下可讀的檔案，新到舊；complete 為 false 代表資料夾太大沒列完 */
   list(folders: string[]): Promise<{ files: DropboxFile[]; complete: boolean }>;
   download(id: string): Promise<Uint8Array>;
@@ -54,6 +84,20 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
     return access.token;
   };
 
+  const post = async (path: string, body: unknown): Promise<Entry> => {
+    const res = await fetch(API + path, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await accessToken()}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      console.error("Dropbox failed:", path, res.status, (await res.text()).slice(0, 300));
+      throw new Error(`Dropbox 查詢失敗（HTTP ${res.status}）`);
+    }
+    return await res.json();
+  };
+
   const listFolder = async (folder: string) => {
     const files: DropboxFile[] = [];
     let path = "/2/files/list_folder";
@@ -72,17 +116,10 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
       }
       const { entries, cursor, has_more } = await res.json();
       for (const e of entries) {
-        const kind = SHEET.test(e.name) ? "sheet" : IMAGE.test(e.name) ? "image" : undefined;
-        if (e[".tag"] !== "file" || !kind || e.name.startsWith("~$")) continue;
         const full: string = e.path_display ?? e.name;
         const at = full.toLowerCase().indexOf(`/${base.toLowerCase()}/`);
-        files.push({
-          id: e.id,
-          kind,
-          path: at < 0 ? full : full.slice(at + 1),
-          size: e.size,
-          modified: String(e.server_modified).slice(0, 10),
-        });
+        const file = toFile(e, at < 0 ? full : full.slice(at + 1));
+        if (file) files.push(file);
       }
       if (!has_more) return { files, complete: true };
       path = "/2/files/list_folder/continue";
@@ -92,10 +129,43 @@ export function dropboxAccount(loadRefreshToken: () => Promise<string | null>, a
   };
 
   return {
+    async search(query, kind) {
+      const find = async (options: Record<string, unknown>) => {
+        const body = await post("/2/files/search_v2", {
+          query,
+          options: { path: "", max_results: 100, filename_only: true, ...options },
+        });
+        const entries: Entry[] = body.matches.map((m: Entry) => m.metadata.metadata);
+        return { entries, complete: !body.has_more };
+      };
+      const [files, folders] = await Promise.all([
+        find({ file_extensions: kind === "sheet" ? ["xlsx", "xls", "csv"] : ["jpg", "jpeg", "png", "webp"] }),
+        find({ file_categories: ["folder"] }),
+      ]);
+      return {
+        files: files.entries.flatMap((e) => toFile(e, e.path_display ?? e.name) ?? []).sort(byNewest),
+        folders: folders.entries.filter((e) => e[".tag"] === "folder").map(toFolder),
+        complete: files.complete && folders.complete,
+      };
+    },
+    async browse(folderId = "") {
+      const entries: Entry[] = [];
+      let body = await post("/2/files/list_folder", { path: folderId, limit: 2000 });
+      entries.push(...body.entries);
+      for (let page = 1; body.has_more && page < MAX_PAGES; page++) {
+        body = await post("/2/files/list_folder/continue", { cursor: body.cursor });
+        entries.push(...body.entries);
+      }
+      return {
+        files: entries.flatMap((e) => toFile(e, e.path_display ?? e.name) ?? []).sort(byNewest),
+        folders: entries.filter((e) => e[".tag"] === "folder").map(toFolder),
+        complete: !body.has_more,
+      };
+    },
     async list(folders) {
       const parts = await Promise.all(folders.map(listFolder));
       return {
-        files: parts.flatMap((p) => p.files).sort((a, b) => b.modified.localeCompare(a.modified)),
+        files: parts.flatMap((p) => p.files).sort(byNewest),
         complete: parts.every((p) => p.complete),
       };
     },

@@ -1,12 +1,12 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import type { DropboxAccount } from "./account.ts";
+import { type DropboxAccount, WHOLE_ACCOUNT } from "./account.ts";
 import type { Painter } from "./gemini.ts";
 import { ImageBudget } from "./images.ts";
 import { buildMockupTools } from "./mockup.ts";
 import type { Renderer } from "./render.ts";
 import { buildImageTools, buildFileTools, buildPdfTools, buildTools } from "./tools.ts";
-import { buildPrompt, SYSTEM_PROMPT } from "./prompt.ts";
+import { buildPrompt, externalRules, SYSTEM_PROMPT } from "./prompt.ts";
 import type { Think } from "./handler.ts";
 import { IMAGE_MARK } from "./types.ts";
 
@@ -14,18 +14,21 @@ const MODEL = "claude-opus-5-6";
 const DEADLINE_MS = 110_000; // Supabase 免費方案的函式上限是 150 秒
 
 export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: DropboxAccount, painter?: Painter): Think {
-  return async ({ store, inbound, sender, history, knowledge }) => {
-    const system = knowledge.length === 0
-      ? SYSTEM_PROMPT
-      : `${SYSTEM_PROMPT}\n\n# 公司資料\n` +
-        knowledge.map((k) => `## ${k.topic}\n${k.content}`).join("\n\n");
+  return async ({ store, inbound, role, sender, history, knowledge }) => {
+    const internal = role === "internal";
+    const system = [
+      SYSTEM_PROMPT,
+      ...(role === "internal" ? [] : [externalRules(role)]),
+      ...(knowledge.length ? ["# 公司資料\n" + knowledge.map((k) => `## ${k.topic}\n${k.content}`).join("\n\n")] : []),
+    ].join("\n\n");
 
     const imageIds = history.filter((m) => m.content === IMAGE_MARK && !m.isLuna).map((m) => m.id);
     const { fetchImage } = inbound;
     const attached = new Map<string, string>();
     const budget = new ImageBudget();
     const pdfs: string[] = [];
-    const folders = dropbox ? await store.dropboxFolders() : [];
+    // 公司 Dropbox 只給內部對話；整個帳號再限一對一私訊，誤填在群組時不生效
+    const folders = (dropbox && internal ? await store.dropboxFolders() : []).filter((f) => f !== WHOLE_ACCOUNT || inbound.direct);
     const tools = [
       ...buildTools(store, sender),
       ...buildImageTools(
@@ -33,7 +36,7 @@ export function claudeBrain(client: Anthropic, renderer?: Renderer, dropbox?: Dr
         renderer && { render: renderer.annotate, save: store.saveAnnotation, results: attached },
         budget,
       ),
-      ...(renderer ? buildMockupTools(store, renderer.mockup, budget, attached, painter) : []),
+      ...(renderer ? buildMockupTools(store, renderer.mockup, budget, attached, internal ? painter : undefined) : []),
       ...(renderer ? buildPdfTools(store, renderer.pdf, pdfs) : []),
       ...(dropbox && folders.length > 0 ? buildFileTools(dropbox, folders, budget) : []),
     ];

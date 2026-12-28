@@ -1,4 +1,4 @@
-import { type DropboxAccount, type DropboxFile, MAX_FILE_BYTES } from "./account.ts";
+import { type DropboxAccount, type DropboxFile, type DropboxFolder, type Listing, MAX_FILE_BYTES, WHOLE_ACCOUNT } from "./account.ts";
 import { type DropboxListing, openDropbox, parseDropboxUrl } from "./dropbox.ts";
 import { type Block, ImageBudget, MAX_IMAGE_BYTES, MAX_IMAGES, shownSize } from "./images.ts";
 import { clock } from "./prompt.ts";
@@ -340,6 +340,75 @@ export function buildPdfTools(store: GroupStore, render: Renderer["pdf"], result
 
 const MAX_FOUND = 100;
 
+function fileQuery(input: Record<string, unknown>): { kind: DropboxFile["kind"]; words: string[] } {
+  if (input.type !== "sheet" && input.type !== "image") throw new Error("type 必須是 sheet 或 image");
+  return { kind: input.type, words: Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [] };
+}
+
+/** 整個帳號檔案太多，無法全部列出來比對，改用 Dropbox 搜尋與逐層瀏覽。 */
+function wholeAccountFinders(dropbox: DropboxAccount, fileLines: (files: DropboxFile[]) => string[]): LunaTool[] {
+  const dirs: DropboxFolder[] = [];
+  const report = ({ files, folders, complete }: Listing) => [
+    `資料夾 ${folders.length} 個`,
+    ...folders.slice(0, MAX_FOUND).map((f) => {
+      let n = dirs.findIndex((d) => d.id === f.id) + 1;
+      if (!n) n = dirs.push(f);
+      return `資料夾${n}. ${f.path}`;
+    }),
+    ...(folders.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個資料夾`] : []),
+    `檔案 ${files.length} 個`,
+    ...fileLines(files),
+    ...(complete ? [] : ["結果太多，沒有全部列出"]),
+  ].join("\n");
+
+  return [
+    {
+      name: "find_dropbox_files",
+      description:
+        "在整個公司 Dropbox 搜尋檔名與資料夾名稱，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。只比對名稱，不含上層資料夾；找不到就減少關鍵字，或用 open_dropbox_folder 逐層找。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["sheet", "image"] },
+          keywords: { type: "array", items: { type: "string" }, description: "至少一個，例如 [\"銷售報表\"]" },
+        },
+        required: ["type", "keywords"],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const { kind, words } = fileQuery(input);
+        const query = words.join(" ").trim();
+        if (!query) throw new Error("請給關鍵字，或用 open_dropbox_folder 瀏覽");
+        return report(await dropbox.search(query, kind));
+      },
+    },
+    {
+      name: "open_dropbox_folder",
+      description: "看公司 Dropbox 某個資料夾裡的子資料夾、試算表與圖片。folder 填資料夾編號，不填就是最上層。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          folder: { type: "integer", description: "前面結果給的資料夾編號" },
+          keywords: { type: "array", items: { type: "string" }, description: "只列名稱含全部關鍵字的項目，內容太多時使用" },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+      run: async (input) => {
+        const dir = dirs[Number(input.folder) - 1];
+        if (input.folder !== undefined && !dir) throw new Error("沒有這個資料夾編號");
+        const words = Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [];
+        const match = ({ path }: { path: string }) => {
+          const name = path.split("/").at(-1)!.toLowerCase();
+          return words.every((w) => name.includes(w));
+        };
+        const { files, folders, complete } = await dropbox.browse(dir?.id);
+        return report({ files: files.filter(match), folders: folders.filter(match), complete });
+      },
+    },
+  ];
+}
+
 /** 讀公司 Dropbox 的試算表與圖片。只能開啟本群組開放資料夾裡的檔案，編號只在這次回覆內有效。 */
 export function buildFileTools(dropbox: DropboxAccount, folders: string[], budget: ImageBudget): LunaTool[] {
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
@@ -356,11 +425,20 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[], budge
     }
     return books.get(n)!;
   };
-  const FILE = { type: "integer", description: "find_dropbox_files 給的檔案編號" };
+  const FILE = { type: "integer", description: "找檔案時給的檔案編號" };
   const SHEET = { type: "string", description: "工作表名稱，不填就是第一個" };
   const COLUMN = { type: "string", description: "欄位代號，例如 J" };
 
-  return [
+  const fileLines = (found: DropboxFile[]) => [
+    ...found.slice(0, MAX_FOUND).map((f) => {
+      let n = numbered.findIndex((x) => x.id === f.id) + 1;
+      if (!n) n = numbered.push(f);
+      return `${n}. ${f.path}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`;
+    }),
+    ...(found.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個，請加關鍵字`] : []),
+  ];
+
+  const finders: LunaTool[] = folders.includes(WHOLE_ACCOUNT) ? wholeAccountFinders(dropbox, fileLines) : [
     {
       name: "find_dropbox_files",
       description: "找公司 Dropbox 裡本群組可讀的檔案，新到舊。type 選 sheet（Excel、CSV）或 image（JPG、PNG、WebP）。關鍵字比對資料夾與檔名，全部符合才列出；找不到就減少關鍵字。",
@@ -374,26 +452,24 @@ export function buildFileTools(dropbox: DropboxAccount, folders: string[], budge
         additionalProperties: false,
       },
       run: async (input) => {
-        if (input.type !== "sheet" && input.type !== "image") throw new Error("type 必須是 sheet 或 image");
-        const words = Array.isArray(input.keywords) ? input.keywords.map((w) => String(w).toLowerCase()) : [];
+        const { kind, words } = fileQuery(input);
         listing ??= dropbox.list(folders);
         const { files, complete } = await listing.catch((err) => {
           listing = undefined;
           throw err;
         });
-        const found = files.filter((f) => f.kind === input.type && words.every((w) => f.path.toLowerCase().includes(w)));
-        const lines = found.slice(0, MAX_FOUND).map((f) => {
-          if (!numbered.includes(f)) numbered.push(f);
-          return `${numbered.indexOf(f) + 1}. ${f.path}（${f.modified} ${Math.ceil(f.size / 1000)} KB）`;
-        });
+        const found = files.filter((f) => f.kind === kind && words.every((w) => f.path.toLowerCase().includes(w)));
         return [
           `找到 ${found.length} 個檔案`,
-          ...lines,
-          ...(found.length > MAX_FOUND ? [`只列出前 ${MAX_FOUND} 個，請加關鍵字`] : []),
+          ...fileLines(found),
           ...(complete ? [] : ["資料夾太大，沒有全部找完"]),
         ].join("\n");
       },
     },
+  ];
+
+  return [
+    ...finders,
     {
       name: "view_company_images",
       description:

@@ -14,13 +14,13 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
   return (platform: Platform, groupId: string): GroupStore => {
     const group = { platform, group_id: groupId };
     return {
-      async isApproved() {
+      async access() {
         check(await sb.from("luna_groups").upsert(group, {
           onConflict: "platform,group_id",
           ignoreDuplicates: true,
         }));
-        const row = check(await sb.from("luna_groups").select("approved").match(group).single());
-        return row?.approved === true;
+        const row = check(await sb.from("luna_groups").select("approved, role").match(group).single());
+        return row?.approved === true ? row.role : null;
       },
       async fillLabel(label) {
         check(await sb.from("luna_groups").update({ label }).match(group).is("label", null));
@@ -77,8 +77,8 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
             .match({ ...group, id }).select(TASK_COLUMNS).maybeSingle(),
         );
       },
-      async knowledge() {
-        return check(await sb.from("luna_knowledge").select("topic, content").order("topic")) ?? [];
+      async knowledge(role) {
+        return check(await sb.from("luna_knowledge").select("topic, content").contains("audience", [role]).order("topic")) ?? [];
       },
       async saveAnnotation(name, url) {
         check(await sb.from("luna_annotations").insert({ ...group, name, url }));

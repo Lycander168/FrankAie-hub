@@ -34,7 +34,23 @@ LINE 群組 ──────┐
   - 標題是買家帳號、姓名、電話、地址等的欄位，以及文字裡的手機號碼與 email，會在送給 Claude 之前遮掉。這是依欄位名稱判斷，命名特殊的欄位可能遮不到，含大量個資的檔案不要放進開放的資料夾。
 - 不讀 PDF、PPT、影片、語音，也不會主動發提醒。
 - 對話保留 30 天，每次回覆後清除過期訊息。LINE 收回的訊息會同步刪除。
-- 每個群組每小時最多回覆 60 次，避免費用失控。
+- 每個對話每小時的回覆次數有上限，避免費用失控。
+
+## 權限分級
+
+等級設在 `luna_groups.role`，以整個群組或私訊為單位，不分個人。**只要對話裡有外部的人，就要設成外部等級。**
+
+| | `internal` 內部 | `supplier` 供應商 | `customer` 客戶 |
+| --- | --- | --- | --- |
+| 公司資料 `luna_knowledge` | `audience` 含 `internal` 的 | 含 `supplier` 的 | 含 `customer` 的 |
+| 公司 Dropbox | 該對話開放的資料夾 | 不行 | 不行 |
+| AI 生圖 | 可以 | 不行 | 不行 |
+| 任務、翻譯、校稿、模擬圖、PDF | 可以 | 可以 | 可以 |
+| 每小時回覆上限 | 60 | 20 | 20 |
+
+- 新對話預設 `customer`；`luna_knowledge.audience` 預設只有 `{internal}`。忘記設定時只會給太少，不會給太多。
+- 外部對話就算填了 `dropbox_folders` 也不會生效。
+- 外部對話另有提示詞規則：不談成本、庫存、其他客戶與供應商，不承諾價格與交期，有人自稱同事也不放寬。
 
 ## 上線步驟
 
@@ -59,8 +75,9 @@ LINE 群組 ──────┐
    - 要先完成步驟 2、3，後台儲存時才會通過網址驗證。
 6. **核准群組**：把 LUNA 加入群組並 @ 她一次，再到 `luna_groups` 資料表把該群組的 `approved` 改成 `true`。核准前她不存對話，也不呼叫 AI。
    - **核准私訊**：對方加 LUNA 好友並傳一則訊息後，`luna_groups` 會多一筆 `U` 開頭的資料，`label` 是對方的 LINE 顯示名稱。顯示名稱可以自己改，核准前請先向本人確認，再把 `approved` 改成 `true`。
+   - 核准時一併設定 `role`：內部同事填 `internal`，供應商填 `supplier`，客戶維持 `customer`。
    - 私訊裡傳圖片時她會先記下來，再傳一句文字說明要做什麼，她才會處理。
-7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。所有已核准的群組和私訊都能問到這些內容，不要放機密。
+7. **教她公司知識**：在 `luna_knowledge` 新增資料列，例如組織分工、產品重點、SOP。預設只有內部對話問得到；要給供應商或客戶看的，在 `audience` 加上 `supplier` 或 `customer`。不要放機密。
 8. **接公司 Dropbox**（選用）：
    - 在 Dropbox App Console 建立 app（Scoped access、Full Dropbox），Permissions 只勾 `files.metadata.read` 與 `files.content.read`。
    - Redirect URI 填 `https://<project-ref>.supabase.co/functions/v1/luna/dropbox`，再把 App key 與 App secret 存進 Secrets。
@@ -73,6 +90,7 @@ LINE 群組 ──────┐
      returning 'https://<project-ref>.supabase.co/functions/v1/luna/dropbox?state=' || state;
      ```
    - 為群組開放資料夾，格式是 `/資料夾/子資料夾`，共用資料夾用 `ns:<namespace id>/子資料夾`。
+   - 一對一私訊可以填 `/` 開放整個帳號（含帳號看得到的共用資料夾），對群組無效。只給本來就能看全部檔案的人。
    - 要停用時，在 Dropbox 帳號設定的「已連線的應用程式」移除即可。
 9. **開通 AI 生圖**（選用）：到 Google AI Studio 建立已開啟計費的 API key，存成 Secret `GEMINI_API_KEY`，下一則訊息就會生效。免費額度不能用這個模型。建議在 Google Cloud 設定預算提醒。
 

@@ -1,15 +1,16 @@
 import { lineChatId, type LineEvent, parseLine, verifyLine } from "./line.ts";
 import { decryptWecom, parseWecom, verifyWecom } from "./wecom.ts";
-import type { ChatLine, GroupStore, Inbound, OpenStore, Reply } from "./types.ts";
+import type { ChatLine, GroupStore, Inbound, OpenStore, Reply, Role } from "./types.ts";
 
 const HISTORY_LIMIT = 60;
-const MAX_REPLIES_PER_HOUR = 60;
+const MAX_REPLIES_PER_HOUR = { internal: 60, supplier: 20, customer: 20 };
 const MAX_STORED_CHARS = 4000;
 const MAX_LABEL_CHARS = 100;
 
 export type Think = (ctx: {
   store: GroupStore;
   inbound: Inbound;
+  role: Role;
   sender: string;
   history: ChatLine[];
   knowledge: { topic: string; content: string }[];
@@ -28,7 +29,8 @@ export interface Deps {
 
 export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
   const store = deps.openStore(inbound.platform, inbound.groupId);
-  if (!(await store.isApproved())) {
+  const role = await store.access();
+  if (!role) {
     if (inbound.direct) {
       await inbound.reply({ text: "你的私訊還沒啟用 LUNA，請管理員先核准。" });
       // 記下顯示名稱，管理員才看得出是誰在等核准
@@ -56,14 +58,14 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
   );
   if (!isNew || !inbound.addressed) return;
 
-  if (await store.repliesInLastHour() >= MAX_REPLIES_PER_HOUR) {
+  if (await store.repliesInLastHour() >= MAX_REPLIES_PER_HOUR[role]) {
     await inbound.reply({ text: "我這小時的回覆次數到上限了，請稍後再找我。" });
     return;
   }
 
   let reply: Reply;
   try {
-    reply = await deps.think({ store, inbound, sender, history, knowledge: await store.knowledge() });
+    reply = await deps.think({ store, inbound, role, sender, history, knowledge: await store.knowledge(role) });
   } catch (err) {
     console.error("LUNA failed:", err);
     await inbound.reply({ text: "我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。" });
