@@ -3,8 +3,9 @@ import { createClient } from "@supabase/supabase-js";
 import { dropboxAccount, dropboxConnect, refreshTokenLoader } from "./account.ts";
 import { claudeBrain } from "./brain.ts";
 import { geminiPainter } from "./gemini.ts";
-import { type Deps, handle } from "./handler.ts";
+import { apologizeForPending, type Deps, handle } from "./handler.ts";
 import { remoteRenderer } from "./render.ts";
+import { remoteSheets } from "./spreadsheet.ts";
 import { supabaseStore } from "./store.ts";
 import { remoteUnlock } from "./unlock.ts";
 
@@ -44,11 +45,15 @@ const deps: Deps = {
     dropboxApp && dropboxAccount(refreshTokenLoader(sb), dropboxApp),
     geminiKey ? geminiPainter(geminiKey) : undefined,
     remoteUnlock(url, serviceKey),
+    remoteSheets(url, serviceKey),
   ),
   connectDropbox: dropboxApp && dropboxConnect(sb, dropboxApp, `${url}/functions/v1/luna/dropbox`),
   background: (work) => EdgeRuntime.waitUntil(work),
   line: line && { secret: line[0], token: line[1] },
   wecom: wecom && { token: wecom[0], aesKey: wecom[1] },
 };
+
+// 額度用完或逾時被平台中止前，盡量讓對方知道沒做完
+addEventListener("beforeunload", () => EdgeRuntime.waitUntil(apologizeForPending()));
 
 Deno.serve((req) => handle(req, deps));

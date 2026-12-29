@@ -5,8 +5,9 @@ import { clock } from "./prompt.ts";
 import { pdfReader } from "./pdf.ts";
 import type { Mark, Renderer } from "./render.ts";
 import { bytesSource } from "./slim.ts";
-import { parseSheets, pickSheet, readRows, type Sheet, sumRows } from "./sheets.ts";
+import { mapLimit, noSheets, type SheetService } from "./spreadsheet.ts";
 import { TASK_STATUSES } from "./types.ts";
+import { type Aggregate, type AggregateSpec, type Barcodes, BLANK, type SheetRequest } from "../luna-sheets/types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
 
 export interface LunaTool {
@@ -446,24 +447,24 @@ export function buildFileTools(
   budget: ImageBudget,
   decrypt: (bytes: Uint8Array, password?: string) => Promise<Uint8Array> = (bytes) => Promise.resolve(bytes),
   readPdf = pdfReader(budget),
+  sheets: SheetService = noSheets,
+  links: string[] = [],
 ): LunaTool[] {
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
   const numbered: DropboxFile[] = [];
-  const books = new Map<number, Promise<Sheet[]>>();
-  const open = ({ file: raw, password }: Record<string, unknown>): Promise<Sheet[]> => {
-    const file = numbered[Number(raw) - 1];
+  const opened = new Map<number, Promise<Uint8Array>>();
+  const compute = async (n: number, password: unknown, request: SheetRequest): Promise<string> => {
+    const file = numbered[n - 1];
     if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
     if (file.kind !== "sheet") throw new Error(file.kind === "pdf" ? "這是 PDF，請用 read_company_pdf" : "這是圖片，請用 view_company_images");
     if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
-    const n = Number(raw);
-    if (!books.has(n)) {
-      const book = dropbox.download(file.id)
-        .then((bytes) => decrypt(bytes, password === undefined ? undefined : String(password)))
-        .then((bytes) => parseSheets(bytes, file.path));
-      books.set(n, book);
-      book.catch(() => books.delete(n)); // 補上密碼後可以再試
+    if (!opened.has(n)) {
+      const bytes = dropbox.download(file.id)
+        .then((raw) => decrypt(raw, password === undefined ? undefined : String(password)));
+      opened.set(n, bytes);
+      bytes.catch(() => opened.delete(n)); // 補上密碼後可以再試
     }
-    return books.get(n)!;
+    return sheets.run(await opened.get(n)!, file.path, request);
   };
   const FILE = { type: "integer", description: "找檔案時給的檔案編號" };
   const PASSWORD = {
@@ -569,9 +570,8 @@ export function buildFileTools(
         additionalProperties: false,
       },
       run: async (input) => {
-        const sheets = await open(input);
         const start = Number.isInteger(input.start_row) ? input.start_row as number : 1;
-        return readRows(sheets, pickSheet(sheets, input.sheet), start);
+        return await compute(Number(input.file), input.password, { op: "read", sheet: sheetName(input.sheet), start });
       },
     },
     {
@@ -593,15 +593,201 @@ export function buildFileTools(
       run: async (input) => {
         if (!Number.isInteger(input.header_row)) throw new Error("header_row 必須是整數");
         if (!Array.isArray(input.columns) || input.columns.length === 0) throw new Error("columns 必須是非空陣列");
-        const sheets = await open(input);
-        return sumRows(pickSheet(sheets, input.sheet), {
+        return await compute(Number(input.file), input.password, {
+          op: "sum",
+          sheet: sheetName(input.sheet),
           headerRow: input.header_row as number,
           columns: input.columns.map((c) => String(c).toUpperCase()),
           groupBy: input.group_by === undefined ? undefined : String(input.group_by).toUpperCase(),
         });
       },
     },
+    {
+      name: "create_excel_report",
+      description:
+        "把一或多個試算表依欄位彙總成一份 Excel，程式計算，不用先逐檔加總。內容是每個數值一張交叉表（列欄位 × 月份、含合計公式），加一張彙總資料。下載連結會自動附在回覆前面。欄位用標題文字指定，先用 read_spreadsheet 看過其中一個檔案的標題列再填。各檔欄位要相同，內容不能重複（例如同一個月的「全部」和「已完成」只選一個）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "報表名稱，也是檔名" },
+          files: { type: "array", items: { type: "integer" }, description: `來源檔案編號，最多 ${MAX_REPORT_FILES} 個` },
+          password: PASSWORD,
+          row_fields: { type: "array", items: { type: "string" }, description: "交叉表的列，例如 [\"商品名稱\",\"商品選項貨號\"]，最多 4 個" },
+          values: {
+            type: "array",
+            description: "要加總的數值，最多 4 個。訂單層級的金額在多商品訂單會重複，商品銷售額要用單價乘數量",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string", description: "報表上的名稱，例如 銷售金額" },
+                field: { type: "string", description: "欄位標題" },
+                times: { type: "string", description: "要相乘的另一欄標題，例如 數量；不用乘就不填" },
+              },
+              required: ["name", "field"],
+              additionalProperties: false,
+            },
+          },
+          month: {
+            type: "object",
+            description: "依日期欄位分月，並只算這段期間",
+            properties: {
+              field: { type: "string", description: "日期欄位標題，例如 訂單成立日期" },
+              from: { type: "string", description: "YYYY-MM" },
+              to: { type: "string", description: "YYYY-MM" },
+            },
+            required: ["field", "from", "to"],
+            additionalProperties: false,
+          },
+          exclude: {
+            type: "object",
+            description: "排除某欄等於這些值的列，例如 訂單狀態 = 不成立",
+            properties: { field: { type: "string" }, values: { type: "array", items: { type: "string" } } },
+            required: ["field", "values"],
+            additionalProperties: false,
+          },
+          barcodes: {
+            type: "object",
+            description: "用料號表核對型號並帶入國際條碼",
+            properties: {
+              file: { type: "integer", description: "料號表的檔案編號" },
+              field: { type: "string", description: "row_fields 裡放型號或貨號的那一欄" },
+            },
+            required: ["file", "field"],
+            additionalProperties: false,
+          },
+        },
+        required: ["title", "files", "row_fields", "values"],
+        additionalProperties: false,
+      },
+      run: (input) => createReport(input, numbered, compute, sheets, links),
+    },
   ];
+}
+
+const MAX_REPORT_FILES = 24;
+const REPORT_CONCURRENCY = 4;
+
+const sheetName = (value: unknown) => value === undefined ? undefined : String(value);
+
+function names(value: unknown, field: string, max: number): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > max) throw new Error(`${field} 要有 1 到 ${max} 個`);
+  return [...new Set(value.map((v) => text(v, field)))];
+}
+
+function reportSpec(input: Record<string, unknown>): AggregateSpec {
+  const values = input.values as { name: unknown; field: unknown; times?: unknown }[];
+  if (!Array.isArray(values) || values.length === 0 || values.length > 4) throw new Error("values 要有 1 到 4 個");
+  const spec: AggregateSpec = {
+    rowFields: names(input.row_fields, "row_fields", 4),
+    values: values.map((v) => ({
+      name: text(v?.name, "name"),
+      field: text(v?.field, "field"),
+      ...(v.times === undefined ? {} : { times: text(v.times, "times") }),
+    })),
+  };
+  if (input.month !== undefined) {
+    const { field, from, to } = input.month as Record<string, unknown>;
+    const valid = (m: unknown): m is string => typeof m === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(m);
+    if (!valid(from) || !valid(to) || from > to) throw new Error("month 的 from、to 必須是 YYYY-MM，且 from 不能晚於 to");
+    spec.month = { field: text(field, "month.field"), from, to };
+  }
+  if (input.exclude !== undefined) {
+    const { field, values } = input.exclude as Record<string, unknown>;
+    spec.exclude = { field: text(field, "exclude.field"), values: names(values, "exclude.values", 20) };
+  }
+  return spec;
+}
+
+function monthsBetween(from: string, to: string): string[] {
+  const months: string[] = [];
+  for (let [y, m] = from.split("-").map(Number); months.length < 36; m === 12 ? (y++, m = 1) : m++) {
+    const now = `${y}-${String(m).padStart(2, "0")}`;
+    if (now > to) return months;
+    months.push(now);
+  }
+  throw new Error("期間最多 36 個月");
+}
+
+/** 逐檔彙總再合併。個別檔案失敗不中斷，但一定寫進說明，也要讓模型知道。 */
+async function createReport(
+  input: Record<string, unknown>,
+  numbered: DropboxFile[],
+  compute: (n: number, password: unknown, request: SheetRequest) => Promise<string>,
+  sheets: SheetService,
+  links: string[],
+): Promise<string> {
+  const title = text(input.title, "title").replace(/[\\/:*?"<>|]/g, "-").slice(0, 80);
+  if (!Array.isArray(input.files) || input.files.length === 0 || !input.files.every(Number.isInteger)) {
+    throw new Error("files 必須是檔案編號陣列");
+  }
+  const files: number[] = [...new Set(input.files as number[])];
+  if (files.length > MAX_REPORT_FILES) throw new Error(`一次最多 ${MAX_REPORT_FILES} 個檔案`);
+  const spec = reportSpec(input);
+  const months = spec.month ? monthsBetween(spec.month.from, spec.month.to) : [];
+  const lookup = input.barcodes as { file: number; field: string } | undefined;
+  if (lookup && !spec.rowFields.includes(lookup.field)) throw new Error("barcodes.field 必須是 row_fields 其中一個");
+
+  const groups: Aggregate["groups"] = [];
+  const sources = await mapLimit(files, REPORT_CONCURRENCY, async (n) => {
+    const path = numbered[n - 1]?.path ?? `檔案 ${n}`;
+    try {
+      const part: Aggregate = JSON.parse(await compute(n, input.password, { op: "aggregate", ...spec }));
+      groups.push(...part.groups);
+      if (part.rows === 0) return `${path}：只有標題列，沒有資料`;
+      const skipped = [
+        [part.excluded, "列依條件排除"],
+        [part.outOfPeriod, "列不在期間內"],
+        [part.noDate, "列沒有日期，未計入"],
+        [part.nonNumeric, "格不是數字，未計入"],
+      ].filter(([count]) => count).map(([count, what]) => `${count} ${what}`);
+      return `${path}：採用 ${part.used} 列${skipped.length ? `（${skipped.join("、")}）` : ""}`;
+    } catch (err) {
+      return `${path}：讀取失敗，未計入（${err instanceof Error ? err.message : err}）`;
+    }
+  });
+  if (groups.length === 0) throw new Error(`沒有可用的資料\n${sources.join("\n")}`);
+
+  let barcodes: { field: string; found: Barcodes } | undefined;
+  let match = "";
+  if (lookup) {
+    const at = spec.rowFields.indexOf(lookup.field);
+    const keys = [...new Set(groups.map((g) => g.keys[at]))].filter((k) => k !== BLANK);
+    const blank = groups.some((g) => g.keys[at] === BLANK);
+    try {
+      const found: Barcodes = JSON.parse(await compute(lookup.file, input.password, { op: "barcodes", keys }));
+      const sizes = keys.map((k) => Object.hasOwn(found, k) ? found[k].length : -1);
+      const count = (test: (n: number) => boolean) => sizes.filter(test).length;
+      match = `條碼核對（${numbered[lookup.file - 1].path}）：${keys.length} 個型號，相符 ${count((n) => n === 1)}、有多個條碼待確認 ${
+        count((n) => n > 1)
+      }、料號表條碼空白 ${count((n) => n === 0)}、料號表無此型號 ${count((n) => n < 0)}${blank ? "；另有品項來源沒填型號" : ""}`;
+      barcodes = { field: lookup.field, found };
+    } catch (err) {
+      match = `條碼核對失敗，報表沒有條碼（${err instanceof Error ? err.message : err}）`;
+    }
+  }
+
+  const empty = months.filter((m) => !groups.some((g) => g.month === m));
+  const notes = [
+    ...(spec.month ? [`期間：${spec.month.from} 到 ${spec.month.to}，依「${spec.month.field}」分月`] : []),
+    ...spec.values.map((v) => `${v.name}＝${v.field}${v.times ? ` × ${v.times}` : ""}`),
+    ...(spec.exclude ? [`已排除「${spec.exclude.field}」為 ${spec.exclude.values.join("、")} 的資料`] : []),
+    ...(empty.length ? [`沒有資料的月份：${empty.join("、")}`] : []),
+    ...(match ? [match] : []),
+    "來源檔案：",
+    ...sources,
+  ];
+  const url = await sheets.write({
+    title, notes, rowFields: spec.rowFields, values: spec.values.map((v) => v.name), months, barcodes, groups,
+  });
+  links.push(`${title}（Excel，連結 7 天內有效）\n${url}&openExternalBrowser=1`);
+  const total = (part: Aggregate["groups"]) =>
+    spec.values.map((v, i) => `${v.name}=${Math.round(part.reduce((a, g) => a + g.sums[i], 0) * 100) / 100}`).join(" | ");
+  return [
+    "Excel 已產生",
+    `總計：${total(groups)}`,
+    ...months.map((m) => `${m}：${total(groups.filter((g) => g.month === m))}`),
+    ...notes,
+  ].join("\n");
 }
 
 /** 丟出的錯誤會由 tool runner 轉成 is_error 結果，讓模型自行修正或如實回報。 */

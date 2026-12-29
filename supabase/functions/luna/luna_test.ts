@@ -8,7 +8,7 @@ import * as XLSX from "@e965/xlsx";
 import { dropboxAccount, dropboxConnect } from "./account.ts";
 import { claudeBrain } from "./brain.ts";
 import { parseDropboxUrl } from "./dropbox.ts";
-import { type Deps, handle } from "./handler.ts";
+import { apologizeForPending, type Deps, handle, processMessage } from "./handler.ts";
 import { type Block, ImageBudget, shownSize } from "./images.ts";
 import { geminiPainter } from "./gemini.ts";
 import { tiles } from "./pdf.ts";
@@ -18,11 +18,19 @@ import { buildMockupTools } from "./mockup.ts";
 import { buildPrompt } from "./prompt.ts";
 import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
+import { runRequest } from "../luna-sheets/run.ts";
+import type { WorkbookJob } from "../luna-sheets/types.ts";
+import type { SheetService } from "./spreadsheet.ts";
 import { openLocked } from "./unlock.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
 
 const noSource = () => {
   throw new Error("unused");
+};
+
+const localSheets: SheetService = {
+  run: (bytes, path, request) => Promise.resolve().then(() => runRequest(bytes, path, request)),
+  write: () => Promise.reject(new Error("unused")),
 };
 
 const SECRET = "line-secret";
@@ -539,7 +547,7 @@ Deno.test("報表：依資料夾找檔案、隱藏買家個資、由程式加總
       downloads.push(id);
       return Promise.resolve(incomeReport());
     },
-  }, ["ns:1/銷售報表"], budget);
+  }, ["ns:1/銷售報表"], budget, undefined, undefined, localSheets);
 
   await assertRejects(() => Promise.resolve().then(() => read.run({ file: 1 })), Error, "沒有這個檔案編號");
   const found = String(await find.run({ type: "sheet", keywords: ["income", "202611"] }));
@@ -581,7 +589,7 @@ Deno.test("報表：CSV 中文與舊版 xls 都讀得到", async () => {
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path, size: 9, modified: "2026-12-01" }] }),
       download: () => Promise.resolve(bytes),
-    }, ["ns:1/a"], new ImageBudget());
+    }, ["ns:1/a"], new ImageBudget(), undefined, undefined, localSheets);
     await find.run({ type: "sheet", keywords: [] });
     assertStringIncludes(String(await read.run({ file: 1 })), want);
   }
@@ -726,7 +734,7 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path: "Order.xlsx", size: 9, modified: "2026-12-01" }] }),
       download: () => Promise.resolve(locked),
-    }, ["ns:1/a"], new ImageBudget(), (bytes, password) => openLocked(bytes, password, unlock, store));
+    }, ["ns:1/a"], new ImageBudget(), (bytes, password) => openLocked(bytes, password, unlock, store), undefined, localSheets);
     return { find, read, sum };
   };
   const { find, read, sum } = tools();
@@ -1125,4 +1133,85 @@ Deno.test("讀 PDF：瘦身後仍很大就上傳引用，回覆結束後刪除",
   assertEquals((await PDFDocument.load(uploaded)).getPageCount(), 2);
   assert(uploaded.length > 13_000_000 && uploaded.length < 13_100_000, String(uploaded.length));
   assertEquals(calls.at(-1), "DELETE /v1/files/file_1");
+});
+
+function orders(rows: unknown[][]): Uint8Array {
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["訂單狀態", "訂單成立日期", "商品選項貨號", "單價", "數量", "買家帳號"], ...rows]), "orders");
+  return new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" }));
+}
+
+Deno.test("Excel 報表：跨檔合併、核對條碼，空檔與讀不到的檔案都要說明", async () => {
+  const master = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(master, XLSX.utils.aoa_to_sheet([["國際條碼", "型號", "成本"], ["4711111111111", "ly-a1", 99], ["", "LY-B2", 50]]), "內部");
+  const contents: Record<string, Uint8Array> = {
+    "id:1": orders([["完成", "2026-01-05 10:00", "LY-A1", "1,000", "2", "secret"], ["不成立", "2026-01-06 10:00", "LY-A1", 1000, 1, "secret"]]),
+    "id:2": orders([["完成", "2026-02-01 10:00", "LY-A1", 1000, 1, "x"], ["完成", "2026-02-02 10:00", "LY-B2", 300, 1, "x"], ["完成", "2025-12-31 23:00", "LY-B2", 300, 1, "x"]]),
+    "id:3": orders([]),
+    "id:5": new Uint8Array(XLSX.write(master, { type: "array", bookType: "xlsx" })),
+  };
+  const jobs: WorkbookJob[] = [];
+  const links: string[] = [];
+  const tools = buildFileTools({
+    search: () => Promise.reject(new Error("unused")),
+    source: noSource,
+    browse: () => Promise.reject(new Error("unused")),
+    thumbnail: () => Promise.reject(new Error("unused")),
+    list: () => Promise.resolve({
+      complete: true,
+      files: [1, 2, 3, 4, 5].map((n) => ({ id: `id:${n}`, kind: "sheet" as const, path: `報表/${n}.xlsx`, size: 9, modified: "2026-12-01" })),
+    }),
+    download: (id) => contents[id] ? Promise.resolve(contents[id]) : Promise.reject(new Error("下載失敗")),
+  }, ["ns:1/a"], new ImageBudget(), undefined, undefined, {
+    ...localSheets,
+    write: (job) => (jobs.push(job), Promise.resolve("https://x/f.xlsx?token=t")),
+  }, links);
+  await tools[0].run({ type: "sheet", keywords: [] });
+  const report = tools.find((t) => t.name === "create_excel_report")!;
+  const input = {
+    title: "蝦皮/1-3月", files: [1, 2, 3, 4],
+    row_fields: ["商品選項貨號"],
+    values: [{ name: "銷售額", field: "單價", times: "數量" }, { name: "件數", field: "數量" }],
+    month: { field: "訂單成立日期", from: "2026-01", to: "2026-03" },
+    exclude: { field: "訂單狀態", values: ["不成立"] },
+    barcodes: { file: 5, field: "商品選項貨號" },
+  };
+  const result = String(await report.run(input));
+  assertStringIncludes(result, "總計：銷售額=3300 | 件數=4");
+  assertStringIncludes(result, "2026-01：銷售額=2000 | 件數=2");
+  assertStringIncludes(result, "沒有資料的月份：2026-03");
+  assertStringIncludes(result, "2 個型號，相符 1、有多個條碼待確認 0、料號表條碼空白 1");
+  assertStringIncludes(result, "報表/2.xlsx：採用 2 列（1 列不在期間內）");
+  assertStringIncludes(result, "報表/3.xlsx：只有標題列，沒有資料");
+  assertStringIncludes(result, "報表/4.xlsx：讀取失敗，未計入（下載失敗）");
+  assertEquals(links, ["蝦皮-1-3月（Excel，連結 7 天內有效）\nhttps://x/f.xlsx?token=t&openExternalBrowser=1"]);
+  assertEquals(jobs[0].barcodes!.found, { "LY-A1": ["4711111111111"], "LY-B2": [] });
+  assert(!JSON.stringify(jobs).includes("secret"));
+
+  await assertRejects(() => report.run({ ...input, files: [1], values: [{ name: "x", field: "沒這欄" }] }) as Promise<string>, Error, "找不到欄位：沒這欄");
+  await assertRejects(() => report.run({ ...input, month: { ...input.month, to: "2025-01" } }) as Promise<string>, Error, "from 不能晚於 to");
+});
+
+Deno.test("被平台中止前會回覆，而且只回一次", async () => {
+  const { store } = fakeStore();
+  const replies: string[] = [];
+  let finish!: (r: { text: string }) => void;
+  const inbound: Inbound = {
+    platform: "line", groupId: "G", messageId: "big", senderId: "U", text: "@LUNA 報表", addressed: true,
+    reply: ({ text }) => (replies.push(text), Promise.resolve()),
+    senderName: () => Promise.resolve("小明"),
+  };
+  const work = processMessage(inbound, {
+    openStore: () => store, background: () => {}, think: () => new Promise((resolve) => finish = resolve),
+  });
+  while (!finish) await new Promise((r) => setTimeout(r, 1));
+  await apologizeForPending();
+  await apologizeForPending();
+  assertEquals(replies.length, 1);
+  assertStringIncludes(replies[0], "一次做不完");
+  finish({ text: "完成" });
+  await work;
+  replies.length = 0;
+  await apologizeForPending();
+  assertEquals(replies, []);
 });

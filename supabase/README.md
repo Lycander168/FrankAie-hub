@@ -77,7 +77,7 @@ LINE 群組 ──────┐
    | `GEMINI_API_KEY` | Google AI Studio（選用，AI 生圖才需要） |
 
    只設定其中一個平台也能運作。
-3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf luna-unlock --use-api`。`luna-render` 負責畫標註圖與模擬圖、`luna-pdf` 負責排版 PDF、`luna-unlock` 負責解開有密碼的 Excel，都只接受 `luna` 內部呼叫。
+3. **部署**：在 repo 根目錄執行 `supabase functions deploy luna luna-render luna-pdf luna-unlock luna-sheets --use-api`。`luna-render` 負責畫標註圖與模擬圖、`luna-pdf` 負責排版 PDF、`luna-unlock` 負責解開有密碼的 Excel、`luna-sheets` 負責讀試算表與產生 Excel，都只接受 `luna` 內部呼叫。
 4. **接 LINE**：建議另開一個內部專用官方帳號，不要用對客戶的帳號。
    - Webhook URL 填 `https://<project-ref>.supabase.co/functions/v1/luna/line`，並開啟 Use webhook。
    - 開啟 Allow bot to join group chats，關閉自動回應訊息。
@@ -110,7 +110,7 @@ LINE 群組 ──────┐
 ## 開發
 
 ```bash
-cd supabase/functions/luna        # 或 luna-render、luna-pdf、luna-unlock
+cd supabase/functions/luna        # 或 luna-render、luna-pdf、luna-unlock、luna-sheets
 deno check *.ts
 deno test --allow-env --allow-read --allow-sys
 ```

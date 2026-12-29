@@ -118,10 +118,11 @@ export function supabaseStore(sb: SupabaseClient): OpenStore {
         check(await sb.from("luna_annotations").delete().lt("created_at", cutoff));
         check(await sb.from("luna_ai_images").delete().lt("created_at", cutoff));
 
-        // 標註圖與 PDF 依日期分資料夾，每次清掉最舊的一個過期資料夾
-        const bucket = sb.storage.from("luna-annotated");
-        const oldest = check(await bucket.list("", { limit: 1, sortBy: { column: "name", order: "asc" } }))?.[0]?.name;
-        if (oldest && oldest < cutoff.slice(0, 10)) {
+        // 產生的檔案依日期分資料夾，每次清掉最舊的一個過期資料夾
+        for (const name of ["luna-annotated", "luna-files"]) {
+          const bucket = sb.storage.from(name);
+          const oldest = check(await bucket.list("", { limit: 1, sortBy: { column: "name", order: "asc" } }))?.[0]?.name;
+          if (!oldest || oldest >= cutoff.slice(0, 10)) continue;
           const files = check(await bucket.list(oldest, { limit: 1000 })) ?? [];
           check(await bucket.remove(files.map((f) => `${oldest}/${f.name}`)));
         }

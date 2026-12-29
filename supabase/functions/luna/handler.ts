@@ -27,6 +27,17 @@ export interface Deps {
   connectDropbox?: (url: URL) => Promise<Response>;
 }
 
+const pending = new Set<Inbound>();
+
+/** 函式被平台中止前呼叫；LINE 的回覆憑證只能用一次，不會重複回覆。 */
+export async function apologizeForPending(): Promise<void> {
+  const waiting = [...pending];
+  pending.clear();
+  await Promise.allSettled(
+    waiting.map((m) => m.reply({ text: "這件工作太大，我一次做不完，已經中斷。請分成幾次叫我，例如一次處理 3 個月。" })),
+  );
+}
+
 export async function processMessage(inbound: Inbound, deps: Deps): Promise<void> {
   const store = deps.openStore(inbound.platform, inbound.groupId);
   const role = await store.access();
@@ -64,12 +75,15 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
   }
 
   let reply: Reply;
+  pending.add(inbound);
   try {
     reply = await deps.think({ store, inbound, role, sender, history, knowledge: await store.knowledge(role) });
   } catch (err) {
     console.error("LUNA failed:", err);
     await inbound.reply({ text: "我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。" });
     return;
+  } finally {
+    pending.delete(inbound);
   }
   await inbound.reply(reply);
   const attached = reply.images?.length ? `（已附上 ${reply.images.length} 張圖）\n` : "";

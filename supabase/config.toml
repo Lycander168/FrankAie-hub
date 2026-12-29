@@ -15,3 +15,7 @@ import_map = "./functions/luna-pdf/deno.json"
 [functions.luna-unlock]
 verify_jwt = false
 import_map = "./functions/luna-unlock/deno.json"
+
+[functions.luna-sheets]
+verify_jwt = false
+import_map = "./functions/luna-sheets/deno.json"

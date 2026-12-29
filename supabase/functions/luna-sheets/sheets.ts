@@ -14,7 +14,7 @@ const MAX_GROUPS = 100;
 const HIDDEN = "[個資已隱藏]";
 const PERSONAL_HEADER =
   /^(買家(帳號|姓名|名稱|備註)?|(收件|收貨|訂購|聯絡)(人|者).*|(客戶|會員)(姓名|帳號)|姓名|.*(電話|手機|地址|身分證|身份證|電子郵件|e-?mail).*)$/i;
-const TOTAL_ROW = /^(總計|合計|小計|total)/i;
+export const TOTAL_ROW = /^(總計|合計|小計|total)/i;
 
 function cellValue(cell: XLSX.CellObject | undefined): Cell {
   if (!cell || cell.v === undefined || cell.v === null || cell.t === "z") return null;
@@ -98,7 +98,7 @@ export function readRows(sheets: Sheet[], sheet: Sheet, start: number): string {
   ].join("\n");
 }
 
-function toNumber(cell: Cell | undefined): number | undefined {
+export function toNumber(cell: Cell | undefined): number | undefined {
   if (typeof cell === "number") return cell;
   if (typeof cell !== "string") return undefined;
   const text = cell.replace(/,/g, "").replace(/^(NT)?\$/, "");
