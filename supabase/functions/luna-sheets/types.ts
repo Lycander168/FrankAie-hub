@@ -8,6 +8,8 @@ export interface AggregateSpec {
   /** 依這個日期欄位分月，並只留下區間內的資料（YYYY-MM） */
   month?: { field: string; from: string; to: string };
   exclude?: { field: string; values: string[] };
+  /** 這個欄位的值（例如訂單編號）若在 seen 裡，代表其他檔案已經算過，整列略過 */
+  unique?: { field: string; seen: string[] };
 }
 
 export interface Aggregate {
@@ -19,6 +21,10 @@ export interface Aggregate {
   excluded: number;
   noDate: number;
   nonNumeric: number;
+  /** 因為其他檔案已經算過而略過的列數 */
+  duplicates: number;
+  /** 這個檔案出現過的 unique 欄位值，含被排除的列 */
+  ids: string[];
   groups: { keys: string[]; month: string; sums: number[] }[];
 }
 

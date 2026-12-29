@@ -21,7 +21,6 @@ import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./to
 import { runRequest } from "../luna-sheets/run.ts";
 import type { WorkbookJob } from "../luna-sheets/types.ts";
 import { remoteSheets, type SheetService } from "./spreadsheet.ts";
-import { openLocked } from "./unlock.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
 
 const noSource = () => {
@@ -714,7 +713,7 @@ Deno.test("Dropbox 全帳號：搜尋名稱、逐層瀏覽、編號接續，只�
 });
 
 Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可再開，之後自動套用", async () => {
-  // 只需要看起來像加密檔；真正的解密在 luna-unlock 測試
+  // 只需要看起來像加密檔；真正的解密在 luna-sheets 測試
   const locked = new Uint8Array([0xd0, 0xcf, ...new Uint8Array(new Uint16Array([..."EncryptionInfo"].map((c) => c.charCodeAt(0))).buffer)]);
   const saved: string[] = [];
   const tried: string[] = [];
@@ -722,9 +721,12 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
     filePasswords: () => Promise.resolve([...saved]),
     saveFilePassword: (p: string) => (saved.unshift(p), Promise.resolve()),
   };
-  const unlock = (_: Uint8Array, password: string) => {
-    tried.push(password);
-    return Promise.resolve(password === "right" ? incomeReport() : null);
+  const sheets: SheetService = {
+    ...localSheets,
+    run: (_, path, request, password) => {
+      tried.push(password!);
+      return password === "right" ? localSheets.run(incomeReport(), path, request) : Promise.reject(new Error("密碼不正確"));
+    },
   };
   const tools = () => {
     const [find, , , read, sum] = buildFileTools({
@@ -734,7 +736,7 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
       thumbnail: () => Promise.reject(new Error("unused")),
       list: () => Promise.resolve({ complete: true, files: [{ id: "id:x", kind: "sheet", path: "Order.xlsx", size: 9, modified: "2026-12-01" }] }),
       download: () => Promise.resolve(locked),
-    }, ["ns:1/a"], new ImageBudget(), (bytes, password) => openLocked(bytes, password, unlock, store), undefined, localSheets);
+    }, ["ns:1/a"], new ImageBudget(), store, undefined, sheets);
     return { find, read, sum };
   };
   const { find, read, sum } = tools();
@@ -745,12 +747,11 @@ Deno.test("有密碼的檔案：缺密碼時說明，補上後同一次回覆可
   assertStringIncludes(String(await read.run({ file: 1, password: "right", sheet: "Income" })), "錢包入帳金額");
   assertEquals(saved, ["right"]);
   await sum.run({ file: 1, sheet: "Income", header_row: 2, columns: ["E"] });
-  assertEquals(tried, ["wrong", "right"]);
+  assertEquals(tried, ["wrong", "right", "right"]);
 
   const next = tools();
   await next.find.run({ type: "sheet", keywords: [] });
   assertStringIncludes(String(await next.read.run({ file: 1, sheet: "Income" })), "錢包入帳金額");
-  assertEquals(await openLocked(incomeReport(), undefined, unlock, store), incomeReport());
 });
 
 Deno.test("Dropbox 授權：沒有有效 state 不能連線，state 只能用一次", async () => {
@@ -1181,7 +1182,7 @@ Deno.test("Excel 報表：跨檔合併、核對條碼，空檔與讀不到的檔
   assertStringIncludes(result, "2026-01：銷售額=2000 | 件數=2");
   assertStringIncludes(result, "沒有資料的月份：2026-03");
   assertStringIncludes(result, "2 個型號，相符 1、有多個條碼待確認 0、料號表條碼空白 1");
-  assertStringIncludes(result, "報表/2.xlsx：採用 2 列（1 列不在期間內）");
+  assertStringIncludes(result, "報表/2.xlsx：採用 2 列，月份 2026-02（1 列不在期間內）");
   assertStringIncludes(result, "報表/3.xlsx：只有標題列，沒有資料");
   assertStringIncludes(result, "報表/4.xlsx：讀取失敗，未計入（下載失敗）");
   assertEquals(links, ["蝦皮-1-3月（Excel，連結 7 天內有效）\nhttps://x/f.xlsx?token=t&openExternalBrowser=1"]);
@@ -1272,6 +1273,52 @@ Deno.test("試算表服務：同時最多兩個，額度用完會重試，內容
     globalThis.fetch = () => (calls++, Promise.resolve(new Response("找不到欄位：x", { status: 422 })));
     await assertRejects(() => service.run(new Uint8Array(1), "a.xlsx", request), Error, "找不到欄位");
     assertEquals(calls, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+Deno.test("Excel 報表：期間重疊的訂單只算一次，以較新的檔案為準", async () => {
+  const contents: Record<string, Uint8Array> = {
+    "id:1": orders([["完成", "2026-01-05", "A", 100, 1, "x"], ["完成", "2026-02-05", "B", 100, 1, "x"]]),
+    "id:2": orders([["不成立", "2026-02-05", "B", 100, 1, "x"], ["完成", "2026-03-05", "C", 100, 1, "x"]]),
+  };
+  const tools = buildFileTools({
+    search: () => Promise.reject(new Error("unused")),
+    source: noSource,
+    browse: () => Promise.reject(new Error("unused")),
+    thumbnail: () => Promise.reject(new Error("unused")),
+    list: () => Promise.resolve({
+      complete: true,
+      files: [1, 2].map((n) => ({ id: `id:${n}`, kind: "sheet" as const, path: `20260${n + 1}.xlsx`, size: 9, modified: "2026-10-01" })),
+    }),
+    download: (id) => Promise.resolve(contents[id]),
+  }, ["ns:1/a"], new ImageBudget(), undefined, undefined, { ...localSheets, write: () => Promise.resolve("https://x/f?t=1") });
+  await tools[0].run({ type: "sheet", keywords: [] });
+  const report = tools.find((t) => t.name === "create_excel_report")!;
+  const input = {
+    title: "t", files: [1, 2], row_fields: ["訂單狀態"], values: [{ name: "銷售額", field: "單價", times: "數量" }],
+    month: { field: "訂單成立日期", from: "2026-01", to: "2026-03" },
+    exclude: { field: "訂單狀態", values: ["不成立"] },
+  };
+  // 測試檔沒有訂單編號，貨號剛好每張訂單不同
+  const result = String(await report.run({ ...input, unique_by: "商品選項貨號" }));
+  assertStringIncludes(result, "總計：銷售額=200");
+  assertStringIncludes(result, "202602.xlsx：採用 1 列，月份 2026-01（1 列與較新的檔案重複）");
+  assertStringIncludes(String(await report.run({ ...input, exclude: undefined })), "注意：2026-02 同時出現在多個檔案");
+});
+
+Deno.test("試算表服務：內部呼叫次數到上限會等候再試，等太久就說明", async () => {
+  const realFetch = globalThis.fetch;
+  const limited = (retryAfterMs: number) => Object.assign(new Error("Rate limit exceeded"), { name: "RateLimitError", retryAfterMs });
+  let calls = 0;
+  try {
+    const service = remoteSheets("https://x", "k", 1);
+    const run = () => service.run(new Uint8Array(1), "a.xlsx", { op: "read", start: 1 });
+    globalThis.fetch = () => calls++ < 6 ? Promise.reject(limited(2)) : Promise.resolve(new Response("ok"));
+    assertEquals(await run(), "ok");
+    globalThis.fetch = () => Promise.reject(limited(55_000));
+    await assertRejects(run, Error, "約一分鐘後可以繼續");
   } finally {
     globalThis.fetch = realFetch;
   }

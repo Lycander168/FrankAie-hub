@@ -23,7 +23,7 @@ Deno.test("彙總：自動找標題列，排除總計，未計入的列都有計
     ],
   }];
   assertEquals(aggregate(sheets, spec), {
-    sheet: "明細", rows: 4, used: 2, outOfPeriod: 1, excluded: 0, noDate: 1, nonNumeric: 1,
+    sheet: "明細", rows: 4, used: 2, outOfPeriod: 1, excluded: 0, noDate: 1, nonNumeric: 1, duplicates: 0, ids: [],
     groups: [{ keys: ["A"], month: "2026-01", sums: [2400] }, { keys: ["A"], month: "2026-02", sums: [0] }],
   });
   assertThrows(() => aggregate(sheets, { ...spec, rowFields: ["貨號"] }), Error, "找不到欄位：貨號");

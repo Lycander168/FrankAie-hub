@@ -1,7 +1,0 @@
-{
-  "imports": {
-    "@std/assert": "jsr:@std/assert@1",
-    "cfb": "npm:cfb@1.2.2",
-    "officecrypto-tool": "npm:officecrypto-tool@0.0.19"
-  }
-}

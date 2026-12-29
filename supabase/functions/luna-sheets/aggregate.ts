@@ -20,6 +20,7 @@ export function aggregate(sheets: Sheet[], spec: AggregateSpec): Aggregate {
     ...spec.values.flatMap((v) => v.times ? [v.field, v.times] : [v.field]),
     ...(spec.month ? [spec.month.field] : []),
     ...(spec.exclude ? [spec.exclude.field] : []),
+    ...(spec.unique ? [spec.unique.field] : []),
   ])];
   let best = { missing: needed, sheet: undefined as Sheet | undefined, row: -1 };
   for (const sheet of sheets) {
@@ -38,16 +39,27 @@ export function aggregate(sheets: Sheet[], spec: AggregateSpec): Aggregate {
   const values = spec.values.map((v) => ({ field: at(v.field), times: v.times ? at(v.times) : -1 }));
   const dates = spec.month ? at(spec.month.field) : -1;
   const excludeAt = spec.exclude ? at(spec.exclude.field) : -1;
+  const uniqueAt = spec.unique ? at(spec.unique.field) : -1;
+  const seen = new Set(spec.unique?.seen);
+  const ids = new Set<string>();
   const excluded = new Set(spec.exclude?.values.map((v) => v.trim()));
 
   const result: Aggregate = {
-    sheet: sheet.name, rows: 0, used: 0, outOfPeriod: 0, excluded: 0, noDate: 0, nonNumeric: 0, groups: [],
+    sheet: sheet.name, rows: 0, used: 0, outOfPeriod: 0, excluded: 0, noDate: 0, nonNumeric: 0, duplicates: 0, ids: [], groups: [],
   };
   const groups = new Map<string, Aggregate["groups"][number]>();
   for (const row of sheet.rows.slice(headerRow + 1)) {
     const first = row.find((c) => c !== null);
     if (first === undefined || (typeof first === "string" && TOTAL_ROW.test(first))) continue;
     result.rows++;
+    const id = uniqueAt < 0 ? "" : String(row[uniqueAt] ?? "").trim();
+    if (id) {
+      if (seen.has(id)) {
+        result.duplicates++;
+        continue;
+      }
+      ids.add(id);
+    }
     if (excludeAt >= 0 && excluded.has(String(row[excludeAt] ?? "").trim())) {
       result.excluded++;
       continue;
@@ -67,11 +79,11 @@ export function aggregate(sheets: Sheet[], spec: AggregateSpec): Aggregate {
     }
     result.used++;
     const cells = keys.map((i) => String(row[i] ?? BLANK).trim());
-    const id = JSON.stringify([when, ...cells]);
-    let group = groups.get(id);
+    const key = JSON.stringify([when, ...cells]);
+    let group = groups.get(key);
     if (!group) {
       if (groups.size >= MAX_GROUPS) throw new SheetError("分組太多，請減少列欄位");
-      groups.set(id, group = { keys: cells, month: when, sums: values.map(() => 0) });
+      groups.set(key, group = { keys: cells, month: when, sums: values.map(() => 0) });
     }
     values.forEach(({ field, times }, n) => {
       const a = toNumber(row[field]);
@@ -82,6 +94,7 @@ export function aggregate(sheets: Sheet[], spec: AggregateSpec): Aggregate {
       } else group!.sums[n] += a * b;
     });
   }
+  result.ids = [...ids];
   result.groups = [...groups.values()];
   return result;
 }

@@ -9,6 +9,7 @@ import { mapLimit, noSheets, type SheetService } from "./spreadsheet.ts";
 import { TASK_STATUSES } from "./types.ts";
 import { type Aggregate, type AggregateSpec, type Barcodes, BLANK, type SheetRequest } from "../luna-sheets/types.ts";
 import type { GroupStore, TaskPatch, TaskStatus } from "./types.ts";
+import { type PasswordStore, withPassword } from "./unlock.ts";
 
 export interface LunaTool {
   name: string;
@@ -445,7 +446,7 @@ export function buildFileTools(
   dropbox: DropboxAccount,
   folders: string[],
   budget: ImageBudget,
-  decrypt: (bytes: Uint8Array, password?: string) => Promise<Uint8Array> = (bytes) => Promise.resolve(bytes),
+  passwords: PasswordStore = { filePasswords: () => Promise.resolve([]), saveFilePassword: () => Promise.resolve() },
   readPdf = pdfReader(budget),
   sheets: SheetService = noSheets,
   links: string[] = [],
@@ -453,18 +454,22 @@ export function buildFileTools(
   let listing: ReturnType<DropboxAccount["list"]> | undefined;
   const numbered: DropboxFile[] = [];
   const opened = new Map<number, Promise<Uint8Array>>();
+  const open = (n: number) => {
+    let bytes = opened.get(n);
+    if (!bytes) {
+      opened.set(n, bytes = dropbox.download(numbered[n - 1].id));
+      bytes.catch(() => opened.delete(n)); // 下載失敗可以再試
+    }
+    return bytes;
+  };
   const compute = async (n: number, password: unknown, request: SheetRequest): Promise<string> => {
     const file = numbered[n - 1];
     if (!file) throw new Error("沒有這個檔案編號，請先用 find_dropbox_files");
     if (file.kind !== "sheet") throw new Error(file.kind === "pdf" ? "這是 PDF，請用 read_company_pdf" : "這是圖片，請用 view_company_images");
     if (file.size > MAX_FILE_BYTES) throw new Error("檔案超過 5 MB，無法讀取");
-    if (!opened.has(n)) {
-      const bytes = dropbox.download(file.id)
-        .then((raw) => decrypt(raw, password === undefined ? undefined : String(password)));
-      opened.set(n, bytes);
-      bytes.catch(() => opened.delete(n)); // 補上密碼後可以再試
-    }
-    return sheets.run(await opened.get(n)!, file.path, request);
+    const bytes = await open(n);
+    return await withPassword(bytes, password === undefined ? undefined : String(password), passwords, (unlockWith) =>
+      sheets.run(bytes, file.path, request, unlockWith));
   };
   const FILE = { type: "integer", description: "找檔案時給的檔案編號" };
   const PASSWORD = {
@@ -605,7 +610,7 @@ export function buildFileTools(
     {
       name: "create_excel_report",
       description:
-        "把一或多個試算表依欄位彙總成一份 Excel，程式計算，不用先逐檔加總。內容是每個數值一張交叉表（列欄位 × 月份、含合計公式），加一張彙總資料。下載連結會自動附在回覆前面。欄位用標題文字指定，先用 read_spreadsheet 看過其中一個檔案的標題列再填。各檔欄位要相同，內容不能重複（例如同一個月的「全部」和「已完成」只選一個）。",
+        "把一或多個試算表依欄位彙總成一份 Excel，程式計算，不用先逐檔加總。內容是每個數值一張交叉表（列欄位 × 月份、含合計公式），加一張彙總資料。下載連結會自動附在回覆前面。欄位用標題文字指定，先用 read_spreadsheet 看過其中一個檔案的標題列再填。各檔欄位要相同；期間重疊的檔案可以一起放，用 unique_by 排除重複。結果會列出每個檔案涵蓋的月份、只有標題列的空檔和讀不到的檔案，不用先逐檔打開檢查。",
       inputSchema: {
         type: "object",
         properties: {
@@ -645,6 +650,10 @@ export function buildFileTools(
             required: ["field", "values"],
             additionalProperties: false,
           },
+          unique_by: {
+            type: "string",
+            description: "用來排除重複的欄位標題，例如 訂單編號。同一張訂單出現在多個檔案時只算一次，以較新的檔案為準。訂單檔的期間常會重疊，一定要填",
+          },
           barcodes: {
             type: "object",
             description: "用料號表核對型號並帶入國際條碼",
@@ -659,13 +668,13 @@ export function buildFileTools(
         required: ["title", "files", "row_fields", "values"],
         additionalProperties: false,
       },
-      run: (input) => createReport(input, numbered, compute, sheets, links),
+      run: (input) => createReport(input, numbered, open, compute, sheets, links),
     },
   ];
 }
 
 const MAX_REPORT_FILES = 24;
-const REPORT_CONCURRENCY = 4;
+const DOWNLOAD_CONCURRENCY = 4;
 
 const sheetName = (value: unknown) => value === undefined ? undefined : String(value);
 
@@ -712,6 +721,7 @@ function monthsBetween(from: string, to: string): string[] {
 async function createReport(
   input: Record<string, unknown>,
   numbered: DropboxFile[],
+  open: (n: number) => Promise<Uint8Array>,
   compute: (n: number, password: unknown, request: SheetRequest) => Promise<string>,
   sheets: SheetService,
   links: string[],
@@ -727,24 +737,42 @@ async function createReport(
   const lookup = input.barcodes as { file: number; field: string } | undefined;
   if (lookup && !spec.rowFields.includes(lookup.field)) throw new Error("barcodes.field 必須是 row_fields 其中一個");
 
+  const uniqueBy = input.unique_by === undefined ? undefined : text(input.unique_by, "unique_by");
+  // 較新的檔案先算，重複的訂單才會採用最新狀態。同一天更新的以檔名較後面的優先
+  const newest = (n: number) => `${numbered[n - 1]?.modified} ${numbered[n - 1]?.path}`;
+  files.sort((a, b) => newest(b).localeCompare(newest(a)));
+  await mapLimit(files.filter((n) => numbered[n - 1]?.kind === "sheet" && numbered[n - 1].size <= MAX_FILE_BYTES), DOWNLOAD_CONCURRENCY, (n) =>
+    open(n).catch(() => undefined));
+
   const groups: Aggregate["groups"] = [];
-  const sources = await mapLimit(files, REPORT_CONCURRENCY, async (n) => {
+  const seen = new Set<string>();
+  const covered = new Map<string, number>();
+  const sources: string[] = [];
+  for (const n of files) {
     const path = numbered[n - 1]?.path ?? `檔案 ${n}`;
     try {
-      const part: Aggregate = JSON.parse(await compute(n, input.password, { op: "aggregate", ...spec }));
+      const unique = uniqueBy === undefined ? undefined : { field: uniqueBy, seen: [...seen] };
+      const part: Aggregate = JSON.parse(await compute(n, input.password, { op: "aggregate", ...spec, unique }));
       groups.push(...part.groups);
-      if (part.rows === 0) return `${path}：只有標題列，沒有資料`;
+      part.ids.forEach((id) => seen.add(id));
+      const covers = [...new Set(part.groups.map((g) => g.month))].filter(Boolean).sort();
+      covers.forEach((m) => covered.set(m, (covered.get(m) ?? 0) + 1));
+      if (part.rows === 0) {
+        sources.push(`${path}：只有標題列，沒有資料`);
+        continue;
+      }
       const skipped = [
+        [part.duplicates, "列與較新的檔案重複"],
         [part.excluded, "列依條件排除"],
         [part.outOfPeriod, "列不在期間內"],
         [part.noDate, "列沒有日期，未計入"],
         [part.nonNumeric, "格不是數字，未計入"],
       ].filter(([count]) => count).map(([count, what]) => `${count} ${what}`);
-      return `${path}：採用 ${part.used} 列${skipped.length ? `（${skipped.join("、")}）` : ""}`;
+      sources.push(`${path}：採用 ${part.used} 列${covers.length ? `，月份 ${covers.join("、")}` : ""}${skipped.length ? `（${skipped.join("、")}）` : ""}`);
     } catch (err) {
-      return `${path}：讀取失敗，未計入（${err instanceof Error ? err.message : err}）`;
+      sources.push(`${path}：讀取失敗，未計入（${err instanceof Error ? err.message : err}）`);
     }
-  });
+  }
   if (groups.length === 0) throw new Error(`沒有可用的資料\n${sources.join("\n")}`);
 
   let barcodes: { field: string; found: Barcodes } | undefined;
@@ -767,11 +795,14 @@ async function createReport(
   }
 
   const empty = months.filter((m) => !groups.some((g) => g.month === m));
+  const overlaps = [...covered].filter(([, count]) => count > 1).map(([m]) => m).sort();
   const notes = [
     ...(spec.month ? [`期間：${spec.month.from} 到 ${spec.month.to}，依「${spec.month.field}」分月`] : []),
     ...spec.values.map((v) => `${v.name}＝${v.field}${v.times ? ` × ${v.times}` : ""}`),
     ...(spec.exclude ? [`已排除「${spec.exclude.field}」為 ${spec.exclude.values.join("、")} 的資料`] : []),
     ...(empty.length ? [`沒有資料的月份：${empty.join("、")}`] : []),
+    ...(uniqueBy ? [`同一個「${uniqueBy}」只算一次，以較新的檔案為準`] : []),
+    ...(!uniqueBy && overlaps.length ? [`注意：${overlaps.join("、")} 同時出現在多個檔案，沒有排除重複，金額可能重複計算`] : []),
     ...(match ? [match] : []),
     "來源檔案：",
     ...sources,

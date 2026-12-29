@@ -5,6 +5,8 @@
     "jsr:@std/internal@^1.0.12": "1.0.14",
     "npm:@e965/xlsx@0.20.3": "0.20.3",
     "npm:@supabase/supabase-js@2.121.0": "2.121.0",
+    "npm:cfb@1.2.2": "1.2.2",
+    "npm:officecrypto-tool@0.0.19": "0.0.19",
     "npm:xlsx-js-style@1.2.0": "1.2.0"
   },
   "jsr": {
@@ -104,6 +106,10 @@
       "integrity": "sha512-ROmzCKrTnOwybPcJApAA6WBWij23HVfGVNKqqrZpuyZOHqK2CwHSvpGuyt/UNNvaIjEd8X5IFGp4Mh+Ie1IHJQ==",
       "bin": true
     },
+    "crypto-js@4.2.0": {
+      "integrity": "sha512-KALDyEYgpY+Rlob/iriUtjV6d5Eq+Y191A5g4UqLAi8CyGP9N1+FdVbkc1SxKc2r4YAYqG8JzO2KGL+AizD70Q==",
+      "deprecated": true
+    },
     "exit-on-epipe@1.0.1": {
       "integrity": "sha512-h2z5mrROTxce56S+pnvAV890uu7ls7f1kEvVGJbw1OlFH3/mlJ5bkXu0KRyW94v37zzHPiUd55iLn3DA7TjWpw=="
     },
@@ -116,9 +122,20 @@
     "iceberg-js@0.8.1": {
       "integrity": "sha512-1dhVQZXhcHje7798IVM+xoo/1ZdVfzOMIc8/rgVSijRK38EDqOJoGula9N/8ZI5RD8QTxNQtK/Gozpr+qUqRRA=="
     },
+    "officecrypto-tool@0.0.19": {
+      "integrity": "sha512-nb/HkY025+qgNo2yYIivmAe/7B0UhejJXIzsWMIKB7fSDB317J1WDQvnpKqL+q+A0DCPzFYvK/iAFfWk+3Ygtw==",
+      "dependencies": [
+        "cfb",
+        "crypto-js",
+        "xml2js"
+      ]
+    },
     "printj@1.1.2": {
       "integrity": "sha512-zA2SmoLaxZyArQTOPj5LXecR+RagfPSU5Kw1qP+jkWeNlrq+eJZyY2oS68SU1Z/7/myXM4lo9716laOFAVStCQ==",
       "bin": true
+    },
+    "sax@2.0.1": {
+      "integrity": "sha512-3EGFTcmUfMSr5kv7XkRjsSAGgSza416ZQltLa777RtdT3vQeOO9FIisJzqe/u9dE3/MgFUg9uG5j7T+rHnJrvA=="
     },
     "ssf@0.11.2": {
       "integrity": "sha512-+idbmIXoYET47hH+d7dfm2epdOMUDjqcB4648sTZ+t2JwoyBFL/insLfB/racrDmsKB3diwsDA696pZMieAC5g==",
@@ -150,6 +167,16 @@
         "word"
       ],
       "bin": true
+    },
+    "xml2js@0.6.2": {
+      "integrity": "sha512-T4rieHaC1EXcES0Kxxj4JWgaUQHDk+qwHcYOCFHfiwKz7tOVPLq7Hjq9dM1WCMhylqMEfP7hMcOIChvotiZegA==",
+      "dependencies": [
+        "sax",
+        "xmlbuilder"
+      ]
+    },
+    "xmlbuilder@11.0.1": {
+      "integrity": "sha512-fDlsI/kFEx7gLvbecc0/ohLG50fugQp8ryHzMTuW9vSa1GJ0XYWKnhsUx7oie3G98+r56aTQIUB4kht42R3JvA=="
     }
   },
   "workspace": {
@@ -157,6 +184,8 @@
       "jsr:@std/assert@1",
       "npm:@e965/xlsx@0.20.3",
       "npm:@supabase/supabase-js@2.121.0",
+      "npm:cfb@1.2.2",
+      "npm:officecrypto-tool@0.0.19",
       "npm:xlsx-js-style@1.2.0"
     ]
   }

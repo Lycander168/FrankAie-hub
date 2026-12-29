@@ -7,7 +7,6 @@ import { apologizeForPending, type Deps, handle } from "./handler.ts";
 import { remoteRenderer } from "./render.ts";
 import { remoteSheets } from "./spreadsheet.ts";
 import { supabaseStore } from "./store.ts";
-import { remoteUnlock } from "./unlock.ts";
 
 declare const EdgeRuntime: { waitUntil(work: Promise<unknown>): void };
 
@@ -44,7 +43,6 @@ const deps: Deps = {
     remoteRenderer(url, serviceKey),
     dropboxApp && dropboxAccount(refreshTokenLoader(sb), dropboxApp),
     geminiKey ? geminiPainter(geminiKey) : undefined,
-    remoteUnlock(url, serviceKey),
     remoteSheets(url, serviceKey),
   ),
   connectDropbox: dropboxApp && dropboxConnect(sb, dropboxApp, `${url}/functions/v1/luna/dropbox`),
