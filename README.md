@@ -40,6 +40,12 @@
 
 ---
 
+## LUNA 群組助理
+
+`supabase/` 內是在 LINE 與企業微信工作群組運作的 AI 助理，上線步驟見 [supabase/README.md](supabase/README.md)。
+
+---
+
 ## 安裝方式（在 Claude 中）
 
 1. 把本 repo push 上 GitHub（`Lycander168/FrankAie-hub`）。
