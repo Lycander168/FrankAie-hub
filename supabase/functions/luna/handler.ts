@@ -27,6 +27,9 @@ export interface Deps {
   connectDropbox?: (url: URL) => Promise<Response>;
 }
 
+/** 每月上限或餘額用完；重試沒有用，要管理員處理 */
+const outOfQuota = (err: unknown) => /usage limits|credit balance/i.test(String(err));
+
 const pending = new Set<Inbound>();
 
 /** 函式被平台中止前呼叫；LINE 的回覆憑證只能用一次，不會重複回覆。 */
@@ -80,6 +83,14 @@ export async function processMessage(inbound: Inbound, deps: Deps): Promise<void
     reply = await deps.think({ store, inbound, role, sender, history, knowledge: await store.knowledge(role) });
   } catch (err) {
     console.error("LUNA failed:", err);
+    if (outOfQuota(err)) {
+      await inbound.reply({
+        text: role === "internal"
+          ? "我的 AI 用量已達公司設定的上限，暫時不能工作。請管理員到 Claude Console 的 Limits 調高每月上限，或確認 Billing 的餘額，之後再叫我一次。"
+          : "系統暫時無法回覆，請直接聯絡負責的同事。",
+      });
+      return;
+    }
     await inbound.reply({ text: "我剛剛處理到一半出錯了。如果是任務異動，請先叫我列出任務確認，再決定要不要重試。" });
     return;
   } finally {

@@ -10,10 +10,27 @@ export interface SheetService {
 const unset = () => Promise.reject(new Error("試算表功能還沒設定"));
 export const noSheets: SheetService = { run: unset, write: unset };
 
-export function remoteSheets(supabaseUrl: string, serviceKey: string): SheetService {
+const MAX_RUNNING = 2;
+const ATTEMPTS = 4;
+
+export function remoteSheets(supabaseUrl: string, serviceKey: string, retryDelay = 400): SheetService {
+  // 平台會把同時進來的要求塞進同一個實例，共用 CPU 額度；所以限制同時數量，被中止就換實例重試
+  let running = 0;
+  const waiting: (() => void)[] = [];
   const call = async (body: () => FormData): Promise<string> => {
+    while (running >= MAX_RUNNING) await new Promise<void>((resolve) => waiting.push(resolve));
+    running++;
+    try {
+      return await attemptCall(body);
+    } finally {
+      running--;
+      waiting.shift()?.();
+    }
+  };
+  const attemptCall = async (body: () => FormData): Promise<string> => {
     let status = 0;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, retryDelay * attempt));
       const res = await fetch(`${supabaseUrl}/functions/v1/luna-sheets`, {
         method: "POST",
         headers: { Authorization: `Bearer ${serviceKey}` },

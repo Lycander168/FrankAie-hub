@@ -20,7 +20,7 @@ import type { AnnotateJob, MockupJob, PdfJob, Picture } from "./render.ts";
 import { buildFileTools, buildImageTools, buildPdfTools, buildTools } from "./tools.ts";
 import { runRequest } from "../luna-sheets/run.ts";
 import type { WorkbookJob } from "../luna-sheets/types.ts";
-import type { SheetService } from "./spreadsheet.ts";
+import { remoteSheets, type SheetService } from "./spreadsheet.ts";
 import { openLocked } from "./unlock.ts";
 import type { Annotation, ChatLine, GroupStore, Inbound, Role, Task } from "./types.ts";
 
@@ -1214,4 +1214,65 @@ Deno.test("被平台中止前會回覆，而且只回一次", async () => {
   replies.length = 0;
   await apologizeForPending();
   assertEquals(replies, []);
+});
+
+Deno.test("AI 迴圈：工具用太多次就停止執行工具，要求直接回覆", async () => {
+  const { store } = fakeStore();
+  let calls = 0;
+  let sawWrapUp = false;
+  const client = new Anthropic({
+    apiKey: "test",
+    maxRetries: 0,
+    fetch: (_url, init) => {
+      calls++;
+      sawWrapUp ||= String(init?.body).includes("時間快到了");
+      return Promise.resolve(Response.json({
+        id: `msg${calls}`, type: "message", role: "assistant", model: "m",
+        stop_reason: sawWrapUp ? "end_turn" : "tool_use",
+        content: sawWrapUp ? [{ type: "text", text: "先做到這裡" }] : [{ type: "tool_use", id: `t${calls}`, name: "list_tasks", input: {} }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }));
+    },
+  });
+  const { text } = await claudeBrain(client)({ store, inbound, role: "internal", sender: "小明", history: [], knowledge: [] });
+  assertEquals(text, "先做到這裡");
+  assertEquals(calls, 18);
+});
+
+Deno.test("AI 用量達上限：內部說明怎麼處理，外部不透露原因", async () => {
+  for (const [role, want] of [["internal", "Claude Console"], ["customer", "請直接聯絡負責的同事"]] as const) {
+    const { store } = fakeStore(true, role);
+    const replies: string[] = [];
+    await processMessage({ ...inbound, messageId: role, reply: ({ text }) => (replies.push(text), Promise.resolve()) }, {
+      openStore: () => store, background: () => {},
+      think: () => Promise.reject(new Error("400 You have reached your specified workspace API usage limits.")),
+    });
+    assertEquals(replies.length, 1);
+    assertStringIncludes(replies[0], want);
+  }
+});
+
+Deno.test("試算表服務：同時最多兩個，額度用完會重試，內容錯誤不重試", async () => {
+  const realFetch = globalThis.fetch;
+  let running = 0, peak = 0, calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    peak = Math.max(peak, ++running);
+    await new Promise((r) => setTimeout(r, 2));
+    running--;
+    return calls <= 3 ? new Response("limit", { status: 546 }) : new Response("ok");
+  };
+  try {
+    const service = remoteSheets("https://x", "k", 1);
+    const request = { op: "read", start: 1 } as const;
+    const results = await Promise.all([1, 2, 3, 4, 5].map(() => service.run(new Uint8Array(1), "a.xlsx", request)));
+    assertEquals(results, Array(5).fill("ok"));
+    assertEquals(peak, 2);
+    calls = 0;
+    globalThis.fetch = () => (calls++, Promise.resolve(new Response("找不到欄位：x", { status: 422 })));
+    await assertRejects(() => service.run(new Uint8Array(1), "a.xlsx", request), Error, "找不到欄位");
+    assertEquals(calls, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
